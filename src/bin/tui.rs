@@ -326,9 +326,33 @@ struct ServerPanelState {
     show_qr: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThemePickerKind {
+    Chrome,
+    Terminal,
+}
+
+#[derive(Clone)]
+struct ThemePickerEntry {
+    label: String,
+    chrome: Option<ChromeTheme>,
+    terminal: Option<TerminalThemeChoice>,
+}
+
+struct ThemePickerState {
+    kind: ThemePickerKind,
+    entries: Vec<ThemePickerEntry>,
+    filter: String,
+    list: ListState,
+    original_chrome: ChromeTheme,
+    original_terminal: TerminalThemeChoice,
+    original_terminal_chosen: bool,
+}
+
 struct SettingsModalState {
     list: ListState,
     editing_prefix: Option<String>,
+    theme_picker: Option<ThemePickerState>,
 }
 
 #[derive(Clone, Debug)]
@@ -460,6 +484,8 @@ struct TuiState {
     theme: TuiTheme,
     sidebar_focused: bool,
     sidebar_list: ListState,
+    collapsed_hosts: HashSet<String>,
+    collapsed_sessions: HashSet<String>,
     last_sidebar_rect: Option<Rect>,
     last_sidebar_rows: Vec<SidebarRow>,
     last_tab_hits: Vec<TabHit>,
@@ -506,6 +532,8 @@ impl TuiState {
             theme,
             sidebar_focused: false,
             sidebar_list: ListState::default(),
+            collapsed_hosts: HashSet::new(),
+            collapsed_sessions: HashSet::new(),
             last_sidebar_rect: None,
             last_sidebar_rows: Vec::new(),
             last_tab_hits: Vec::new(),
@@ -1505,6 +1533,23 @@ fn rgb_color(rgb: u32) -> Color {
     Color::Rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
 }
 
+fn format_status_endpoint(endpoint: &str) -> String {
+    if endpoint.starts_with("npipe://") {
+        return "local (pipe)".into();
+    }
+    if endpoint.starts_with("unix://") {
+        return "local (unix)".into();
+    }
+    let char_count = endpoint.chars().count();
+    if char_count > 36 {
+        let mut s: String = endpoint.chars().take(35).collect();
+        s.push('…');
+        s
+    } else {
+        endpoint.to_string()
+    }
+}
+
 fn render_status_bar(
     f: &mut ratatui::Frame<'_>,
     snap: &Snapshot,
@@ -1666,6 +1711,7 @@ fn render_status_bar(
         }
     }
 
+    let endpoint_short = format_status_endpoint(endpoint);
     let right_text = if state.prefix_active {
         "%:split  \":vsplit  [:copy  /:search  H:hosts  ,:settings  ?:help  q:quit"
     } else if state.copy_mode.is_some() {
@@ -1673,7 +1719,7 @@ fn render_status_bar(
     } else if let Some(notice) = state.copy_notice.as_deref().or(snap.notice.as_deref()) {
         notice
     } else {
-        endpoint
+        endpoint_short.as_str()
     };
 
     let left_len: usize = spans.iter().map(|s| s.width()).sum();
@@ -2199,6 +2245,125 @@ fn execute_tab_menu_action(
     }
 }
 
+fn open_theme_picker(state: &TuiState, kind: ThemePickerKind) -> ThemePickerState {
+    let mut entries = Vec::new();
+    let selected_idx = match kind {
+        ThemePickerKind::Chrome => {
+            for b in CHROME_BUILTINS {
+                entries.push(ThemePickerEntry {
+                    label: b.name.to_string(),
+                    chrome: Some(b.chrome.clone()),
+                    terminal: None,
+                });
+            }
+            entries
+                .iter()
+                .position(|e| e.chrome.as_ref() == Some(&state.settings.chrome_theme))
+                .unwrap_or(0)
+        }
+        ThemePickerKind::Terminal => {
+            entries.push(ThemePickerEntry {
+                label: "Follow server".into(),
+                chrome: None,
+                terminal: Some(TerminalThemeChoice::FollowServer),
+            });
+            entries.push(ThemePickerEntry {
+                label: "Rex default".into(),
+                chrome: None,
+                terminal: Some(TerminalThemeChoice::RexDefault),
+            });
+            entries.push(ThemePickerEntry {
+                label: "Follow chrome".into(),
+                chrome: None,
+                terminal: Some(TerminalThemeChoice::FollowChrome),
+            });
+            for b in CHROME_BUILTINS {
+                entries.push(ThemePickerEntry {
+                    label: b.name.to_string(),
+                    chrome: None,
+                    terminal: Some(TerminalThemeChoice::Named(format!(
+                        "{BUILTIN_PREFIX}{}",
+                        b.id
+                    ))),
+                });
+            }
+            entries
+                .iter()
+                .position(|e| e.terminal.as_ref() == Some(&state.settings.terminal_theme))
+                .unwrap_or(0)
+        }
+    };
+    let mut list = ListState::default();
+    if !entries.is_empty() {
+        list.select(Some(selected_idx));
+    }
+    ThemePickerState {
+        kind,
+        entries,
+        filter: String::new(),
+        list,
+        original_chrome: state.settings.chrome_theme.clone(),
+        original_terminal: state.settings.terminal_theme.clone(),
+        original_terminal_chosen: state.settings.terminal_theme_chosen,
+    }
+}
+
+fn filtered_theme_entries(picker: &ThemePickerState) -> Vec<&ThemePickerEntry> {
+    if picker.filter.is_empty() {
+        return picker.entries.iter().collect();
+    }
+    let needle = picker.filter.to_lowercase();
+    picker
+        .entries
+        .iter()
+        .filter(|e| e.label.to_lowercase().contains(&needle))
+        .collect()
+}
+
+fn apply_theme_picker_entry(
+    state: &mut TuiState,
+    host: &HostConnection,
+    kind: ThemePickerKind,
+    entry: &ThemePickerEntry,
+) {
+    match kind {
+        ThemePickerKind::Chrome => {
+            if let Some(chrome) = &entry.chrome {
+                state.settings.chrome_theme = chrome.clone();
+                state.theme = TuiTheme::from_chrome(&state.settings.chrome_theme);
+                if state.settings.terminal_theme == TerminalThemeChoice::FollowChrome {
+                    let _ = host
+                        .commands
+                        .send(HostCommand::Theme(resolve_set_theme(&state.settings)));
+                }
+            }
+        }
+        ThemePickerKind::Terminal => {
+            if let Some(term) = &entry.terminal {
+                state.settings.terminal_theme = term.clone();
+                state.settings.terminal_theme_chosen = true;
+                let _ = host
+                    .commands
+                    .send(HostCommand::Theme(resolve_set_theme(&state.settings)));
+            }
+        }
+    }
+}
+
+fn revert_theme_picker(
+    state: &mut TuiState,
+    host: &HostConnection,
+    picker: ThemePickerState,
+) {
+    state.settings.chrome_theme = picker.original_chrome;
+    state.settings.terminal_theme = picker.original_terminal;
+    state.settings.terminal_theme_chosen = picker.original_terminal_chosen;
+    state.theme = TuiTheme::from_chrome(&state.settings.chrome_theme);
+    let _ = host
+        .commands
+        .send(HostCommand::Theme(resolve_set_theme(&state.settings)));
+}
+
 fn step_theme_setting(
     state: &mut TuiState,
     host: &HostConnection,
@@ -2323,6 +2488,65 @@ fn render_settings_modal(
     theme: &TuiTheme,
     area: Rect,
 ) {
+    if let Some(picker) = &mut modal.theme_picker {
+        let filtered = filtered_theme_entries(picker);
+        let width = area.width.min(68).max(36);
+        let height = area.height.min(22).max(10);
+        let popup = Rect::new(
+            area.x + (area.width.saturating_sub(width)) / 2,
+            area.y + (area.height.saturating_sub(height)) / 2,
+            width,
+            height,
+        );
+        f.render_widget(Clear, popup);
+
+        let kind_label = match picker.kind {
+            ThemePickerKind::Chrome => "Chrome Theme",
+            ThemePickerKind::Terminal => "Terminal Theme",
+        };
+        let title = if picker.filter.is_empty() {
+            format!(" {kind_label} (↑/↓: preview, type: filter, Enter: save, Esc: cancel) ")
+        } else {
+            format!(" {kind_label} [filter: {}_] ", picker.filter)
+        };
+        let items: Vec<ListItem> = if filtered.is_empty() {
+            vec![ListItem::new("  (no matching themes)").style(Style::default().fg(theme.muted))]
+        } else {
+            filtered
+                .iter()
+                .map(|entry| {
+                    let is_saved = match picker.kind {
+                        ThemePickerKind::Chrome => {
+                            entry.chrome.as_ref() == Some(&picker.original_chrome)
+                        }
+                        ThemePickerKind::Terminal => {
+                            entry.terminal.as_ref() == Some(&picker.original_terminal)
+                        }
+                    };
+                    let suffix = if is_saved { " ✓" } else { "" };
+                    ListItem::new(format!("  {}{}", entry.label, suffix))
+                })
+                .collect()
+        };
+
+        let list = List::new(items)
+            .block(
+                Block::default()
+                    .title(title)
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(theme.accent))
+                    .style(Style::default().bg(theme.popover).fg(theme.ink)),
+            )
+            .highlight_style(
+                Style::default()
+                    .fg(theme.on_accent)
+                    .bg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            );
+        f.render_stateful_widget(list, popup, &mut picker.list);
+        return;
+    }
+
     if let Some(buf) = &modal.editing_prefix {
         let width = area.width.min(54).max(28);
         let height = 5.min(area.height);
@@ -2442,8 +2666,10 @@ fn build_sidebar_rows(snap: &Snapshot, state: &TuiState) -> Vec<SidebarRow> {
     let active_canon = canonical_endpoint(&state.current_endpoint);
 
     for host in hosts {
-        let is_active_host = canonical_endpoint(&host.endpoint) == active_canon;
-        let host_prefix = if is_active_host { "▾" } else { "▸" };
+        let host_canon = canonical_endpoint(&host.endpoint);
+        let is_active_host = host_canon == active_canon;
+        let host_expanded = is_active_host && !state.collapsed_hosts.contains(&host_canon);
+        let host_prefix = if host_expanded { "▾" } else { "▸" };
         rows.push(SidebarRow {
             label: format!("{host_prefix} {}", host.label),
             indicator: TabIndicator::None,
@@ -2451,10 +2677,12 @@ fn build_sidebar_rows(snap: &Snapshot, state: &TuiState) -> Vec<SidebarRow> {
             action: SidebarAction::SwitchHost(host),
         });
 
-        if is_active_host {
+        if host_expanded {
             for sess in &snap.sessions {
                 let is_active_sess = snap.session_id.as_deref() == Some(sess.id.as_str());
-                let sess_prefix = if is_active_sess { "▾" } else { "▸" };
+                let sess_expanded =
+                    is_active_sess && !state.collapsed_sessions.contains(&sess.id);
+                let sess_prefix = if sess_expanded { "▾" } else { "▸" };
                 rows.push(SidebarRow {
                     label: format!("  {sess_prefix} {}", sess.label),
                     indicator: TabIndicator::None,
@@ -2462,7 +2690,7 @@ fn build_sidebar_rows(snap: &Snapshot, state: &TuiState) -> Vec<SidebarRow> {
                     action: SidebarAction::SelectSession(sess.id.clone()),
                 });
 
-                if is_active_sess {
+                if sess_expanded {
                     for (idx, tab) in snap.tabs.iter().enumerate() {
                         rows.push(SidebarRow {
                             label: format!("    {}:{}", idx + 1, tab.label),
@@ -2537,23 +2765,78 @@ fn render_sidebar(f: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect) 
     f.render_stateful_widget(list, area, &mut state.sidebar_list);
 }
 
-fn activate_sidebar_row(host: &HostConnection, state: &mut TuiState, idx: usize) {
+fn set_sidebar_collapsed(
+    snap: &Snapshot,
+    state: &mut TuiState,
+    idx: usize,
+    collapse: Option<bool>,
+) -> bool {
+    let Some(row) = state.last_sidebar_rows.get(idx).cloned() else {
+        return false;
+    };
+    match row.action {
+        SidebarAction::SwitchHost(entry) => {
+            let canon = canonical_endpoint(&entry.endpoint);
+            if canon != canonical_endpoint(&state.current_endpoint) {
+                return false;
+            }
+            let currently_collapsed = state.collapsed_hosts.contains(&canon);
+            let target = collapse.unwrap_or(!currently_collapsed);
+            if target {
+                state.collapsed_hosts.insert(canon);
+            } else {
+                state.collapsed_hosts.remove(&canon);
+            }
+            true
+        }
+        SidebarAction::SelectSession(session_id) => {
+            if snap.session_id.as_deref() != Some(session_id.as_str()) {
+                return false;
+            }
+            let currently_collapsed = state.collapsed_sessions.contains(&session_id);
+            let target = collapse.unwrap_or(!currently_collapsed);
+            if target {
+                state.collapsed_sessions.insert(session_id);
+            } else {
+                state.collapsed_sessions.remove(&session_id);
+            }
+            true
+        }
+        SidebarAction::SelectTab { .. } => false,
+    }
+}
+
+fn activate_sidebar_row(
+    host: &HostConnection,
+    snap: &Snapshot,
+    state: &mut TuiState,
+    idx: usize,
+) {
     let Some(row) = state.last_sidebar_rows.get(idx).cloned() else {
         return;
     };
     match row.action {
         SidebarAction::SwitchHost(entry) => {
-            if canonical_endpoint(&entry.endpoint) != canonical_endpoint(&state.current_endpoint) {
+            let canon = canonical_endpoint(&entry.endpoint);
+            if canon != canonical_endpoint(&state.current_endpoint) {
+                state.collapsed_hosts.remove(&canon);
                 state.pending_switch = Some(entry);
+            } else {
+                set_sidebar_collapsed(snap, state, idx, None);
             }
         }
         SidebarAction::SelectSession(session_id) => {
-            let _ = host.commands.send(HostCommand::Select(session_id.clone()));
-            state
-                .settings
-                .sessions
-                .insert(canonical_endpoint(&state.current_endpoint), session_id);
-            state.save_settings();
+            if snap.session_id.as_deref() == Some(session_id.as_str()) {
+                set_sidebar_collapsed(snap, state, idx, None);
+            } else {
+                state.collapsed_sessions.remove(&session_id);
+                let _ = host.commands.send(HostCommand::Select(session_id.clone()));
+                state
+                    .settings
+                    .sessions
+                    .insert(canonical_endpoint(&state.current_endpoint), session_id);
+                state.save_settings();
+            }
         }
         SidebarAction::SelectTab { session, window } => {
             let _ = host.commands.send(HostCommand::Request {
@@ -2684,6 +2967,116 @@ fn handle_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key:
     }
 
     if let Some(modal) = &mut state.settings_modal {
+        if let Some(picker) = &mut modal.theme_picker {
+            let filtered_len = filtered_theme_entries(picker).len();
+            match key.code {
+                KeyCode::Esc => {
+                    if let Some(taken) = modal.theme_picker.take() {
+                        revert_theme_picker(state, host, taken);
+                    }
+                }
+                KeyCode::Enter => {
+                    modal.theme_picker = None;
+                    state.save_settings();
+                }
+                KeyCode::Up => {
+                    if filtered_len > 0 {
+                        let next = picker.list.selected().map_or(0, |i| i.saturating_sub(1));
+                        picker.list.select(Some(next));
+                        let entry = filtered_theme_entries(picker).get(next).cloned().cloned();
+                        let kind = picker.kind;
+                        if let Some(entry) = entry {
+                            apply_theme_picker_entry(state, host, kind, &entry);
+                        }
+                    }
+                }
+                KeyCode::Down => {
+                    if filtered_len > 0 {
+                        let next = picker
+                            .list
+                            .selected()
+                            .map_or(0, |i| (i + 1).min(filtered_len - 1));
+                        picker.list.select(Some(next));
+                        let entry = filtered_theme_entries(picker).get(next).cloned().cloned();
+                        let kind = picker.kind;
+                        if let Some(entry) = entry {
+                            apply_theme_picker_entry(state, host, kind, &entry);
+                        }
+                    }
+                }
+                KeyCode::PageUp => {
+                    if filtered_len > 0 {
+                        let next = picker.list.selected().map_or(0, |i| i.saturating_sub(8));
+                        picker.list.select(Some(next));
+                        let entry = filtered_theme_entries(picker).get(next).cloned().cloned();
+                        let kind = picker.kind;
+                        if let Some(entry) = entry {
+                            apply_theme_picker_entry(state, host, kind, &entry);
+                        }
+                    }
+                }
+                KeyCode::PageDown => {
+                    if filtered_len > 0 {
+                        let next = picker
+                            .list
+                            .selected()
+                            .map_or(0, |i| (i + 8).min(filtered_len - 1));
+                        picker.list.select(Some(next));
+                        let entry = filtered_theme_entries(picker).get(next).cloned().cloned();
+                        let kind = picker.kind;
+                        if let Some(entry) = entry {
+                            apply_theme_picker_entry(state, host, kind, &entry);
+                        }
+                    }
+                }
+                KeyCode::Home => {
+                    if filtered_len > 0 {
+                        picker.list.select(Some(0));
+                        let entry = filtered_theme_entries(picker).first().cloned().cloned();
+                        let kind = picker.kind;
+                        if let Some(entry) = entry {
+                            apply_theme_picker_entry(state, host, kind, &entry);
+                        }
+                    }
+                }
+                KeyCode::End => {
+                    if filtered_len > 0 {
+                        let next = filtered_len - 1;
+                        picker.list.select(Some(next));
+                        let entry = filtered_theme_entries(picker).get(next).cloned().cloned();
+                        let kind = picker.kind;
+                        if let Some(entry) = entry {
+                            apply_theme_picker_entry(state, host, kind, &entry);
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    picker.filter.pop();
+                    let first = filtered_theme_entries(picker).first().cloned().cloned();
+                    if let Some(entry) = first {
+                        picker.list.select(Some(0));
+                        let kind = picker.kind;
+                        apply_theme_picker_entry(state, host, kind, &entry);
+                    } else {
+                        picker.list.select(None);
+                    }
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    picker.filter.push(c);
+                    let first = filtered_theme_entries(picker).first().cloned().cloned();
+                    if let Some(entry) = first {
+                        picker.list.select(Some(0));
+                        let kind = picker.kind;
+                        apply_theme_picker_entry(state, host, kind, &entry);
+                    } else {
+                        picker.list.select(None);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
         if let Some(buf) = &mut modal.editing_prefix {
             match key.code {
                 KeyCode::Esc => {
@@ -2812,8 +3205,17 @@ fn handle_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key:
                         state.last_cursor_style = None;
                         state.save_settings();
                     }
-                    11 | 12 => {
-                        step_theme_setting(state, host, selected, 1);
+                    11 => {
+                        let picker = open_theme_picker(state, ThemePickerKind::Chrome);
+                        if let Some(modal) = &mut state.settings_modal {
+                            modal.theme_picker = Some(picker);
+                        }
+                    }
+                    12 => {
+                        let picker = open_theme_picker(state, ThemePickerKind::Terminal);
+                        if let Some(modal) = &mut state.settings_modal {
+                            modal.theme_picker = Some(picker);
+                        }
                     }
                     _ => {}
                 }
@@ -3332,8 +3734,27 @@ fn handle_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key:
             return;
         }
         match key.code {
-            KeyCode::Esc | KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('q') => {
+            KeyCode::Esc | KeyCode::Tab | KeyCode::Char('q') => {
                 state.sidebar_focused = false;
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                if let Some(idx) = state.sidebar_list.selected() {
+                    set_sidebar_collapsed(snap, state, idx, Some(true));
+                }
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                let expanded = state
+                    .sidebar_list
+                    .selected()
+                    .is_some_and(|idx| set_sidebar_collapsed(snap, state, idx, Some(false)));
+                if !expanded {
+                    state.sidebar_focused = false;
+                }
+            }
+            KeyCode::Char(' ') => {
+                if let Some(idx) = state.sidebar_list.selected() {
+                    set_sidebar_collapsed(snap, state, idx, None);
+                }
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 let len = state.last_sidebar_rows.len();
@@ -3357,7 +3778,7 @@ fn handle_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key:
             }
             KeyCode::Enter => {
                 if let Some(idx) = state.sidebar_list.selected() {
-                    activate_sidebar_row(host, state, idx);
+                    activate_sidebar_row(host, snap, state, idx);
                 }
             }
             KeyCode::Char('b') => {
@@ -3395,6 +3816,7 @@ fn handle_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key:
                 state.settings_modal = Some(SettingsModalState {
                     list,
                     editing_prefix: None,
+                    theme_picker: None,
                 });
             }
             KeyCode::Char('b') => {
@@ -3753,7 +4175,7 @@ fn handle_mouse(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, mo
                             open_tab_menu(state, session, window, label, mouse.column, mouse.row);
                         }
                     } else {
-                        activate_sidebar_row(host, state, idx);
+                        activate_sidebar_row(host, snap, state, idx);
                     }
                 }
             }
