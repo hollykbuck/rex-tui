@@ -1,7 +1,7 @@
 //! Terminal UI client for Rex servers.
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use crossterm::{
     event::{
         self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
@@ -21,28 +21,40 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
 };
 use rex_rune::{
-    connection::{Command, HostCommand, HostConnection, HumanClose, NewSession},
+    connection::{
+        Command, HostCommand, HostConnection, HumanClose, NewSession, hosts::SharedHostState,
+    },
+    hosts::canonical_endpoint,
     layout::{self, Side},
+    platform,
+    settings::Settings,
     terminal::{
         Cell, Frame,
         copy_mode::{CopyModeInput, CopyModeOp, CopyMotion, CopyUnit},
     },
     transport,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{self, Stdout, Write},
+    path::PathBuf,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, Parser)]
 #[command(name = "rex-tui", version, about = "TUI client for Rex servers")]
 struct Args {
-    /// Rex server endpoint (unix://, npipe://, wss://, ssh://). Defaults to REX_SERVER or local socket.
-    #[arg(long)]
+    #[command(subcommand)]
+    cmd: Option<CliCommand>,
+    /// Rex server endpoint (unix://, npipe://, wss://, https://, ssh://). Defaults to REX_SERVER or local socket.
+    #[arg(long, global = true)]
     endpoint: Option<String>,
+    /// Connect to a saved host by label or endpoint.
+    #[arg(long, global = true)]
+    host: Option<String>,
     /// Initially select a session by ID or exact label.
     #[arg(long)]
     session: Option<String>,
@@ -52,6 +64,71 @@ struct Args {
     /// Create a new persistent session with this label on connect.
     #[arg(long, conflicts_with = "session")]
     new: Option<String>,
+    /// List sessions on the target server and exit.
+    #[arg(short = 'l', long)]
+    list: bool,
+    /// Output JSON in --list / ls mode.
+    #[arg(long, global = true)]
+    json: bool,
+    /// Prefix key (e.g. ctrl+b, ctrl+a, alt+a, ctrl+space). Overrides REX_TUI_PREFIX and tui.json.
+    #[arg(long)]
+    prefix: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+enum CliCommand {
+    /// List sessions on the target server and exit.
+    Ls,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct TuiConfig {
+    prefix: Option<String>,
+    hosts: Vec<TuiHostConfig>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct TuiHostConfig {
+    label: String,
+    endpoint: String,
+}
+
+impl TuiConfig {
+    fn path() -> PathBuf {
+        platform::dirs::config().join("tui.json")
+    }
+
+    fn load() -> Self {
+        let Ok(raw) = std::fs::read_to_string(Self::path()) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PrefixKey {
+    code: KeyCode,
+    modifiers: KeyModifiers,
+    label: String,
+}
+
+impl Default for PrefixKey {
+    fn default() -> Self {
+        Self {
+            code: KeyCode::Char('b'),
+            modifiers: KeyModifiers::CONTROL,
+            label: "Ctrl+B".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct HostEntry {
+    label: String,
+    endpoint: String,
+    source: &'static str,
 }
 
 struct TerminalGuard;
@@ -111,6 +188,7 @@ struct Snapshot {
     session_id: Option<String>,
     session_label: String,
     sessions: Vec<SessionSummary>,
+    shared_hosts: Vec<HostEntry>,
     active_window_id: Option<String>,
     tabs: Vec<TabSummary>,
     panes: Vec<PaneView>,
@@ -149,9 +227,21 @@ enum CloseConfirm {
     },
 }
 
+struct HostSwitcherState {
+    list: ListState,
+    hosts: Vec<HostEntry>,
+    custom_input: Option<String>,
+}
+
 struct TuiState {
+    prefix: PrefixKey,
     prefix_active: bool,
     session_picker: Option<ListState>,
+    host_switcher: Option<HostSwitcherState>,
+    base_hosts: Vec<HostEntry>,
+    current_endpoint: String,
+    current_host_label: String,
+    pending_switch: Option<HostEntry>,
     confirm_close: Option<CloseConfirm>,
     copy_mode: Option<CopyModeState>,
     next_copy_epoch: u64,
@@ -163,10 +253,21 @@ struct TuiState {
 }
 
 impl TuiState {
-    fn new() -> Self {
+    fn new(
+        prefix: PrefixKey,
+        base_hosts: Vec<HostEntry>,
+        current_endpoint: String,
+        current_host_label: String,
+    ) -> Self {
         Self {
+            prefix,
             prefix_active: false,
             session_picker: None,
+            host_switcher: None,
+            base_hosts,
+            current_endpoint,
+            current_host_label,
+            pending_switch: None,
             confirm_close: None,
             copy_mode: None,
             next_copy_epoch: 1,
@@ -177,14 +278,309 @@ impl TuiState {
             should_quit: false,
         }
     }
+
+    fn merged_hosts(&self, shared: &[HostEntry]) -> Vec<HostEntry> {
+        let mut merged = Vec::new();
+        let mut seen = HashSet::new();
+        for entry in self.base_hosts.iter().chain(shared.iter()) {
+            let canon = canonical_endpoint(&entry.endpoint);
+            if seen.insert(canon) {
+                merged.push(entry.clone());
+            }
+        }
+        let cur_canon = canonical_endpoint(&self.current_endpoint);
+        if seen.insert(cur_canon) {
+            merged.push(HostEntry {
+                label: self.current_host_label.clone(),
+                endpoint: self.current_endpoint.clone(),
+                source: "active",
+            });
+        }
+        merged
+    }
+}
+
+fn parse_prefix_spec(spec: &str) -> Result<PrefixKey> {
+    let raw = spec.trim();
+    if raw.is_empty() {
+        anyhow::bail!("prefix specification cannot be empty");
+    }
+    let parts: Vec<&str> = raw.split('+').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        anyhow::bail!("invalid prefix specification: {spec}");
+    }
+
+    let mut mods = KeyModifiers::NONE;
+    let mut mod_labels = Vec::new();
+    for &part in &parts[..parts.len() - 1] {
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" | "c" => {
+                mods |= KeyModifiers::CONTROL;
+                if !mod_labels.contains(&"Ctrl") {
+                    mod_labels.push("Ctrl");
+                }
+            }
+            "alt" | "meta" | "m" => {
+                mods |= KeyModifiers::ALT;
+                if !mod_labels.contains(&"Alt") {
+                    mod_labels.push("Alt");
+                }
+            }
+            "shift" | "s" => {
+                mods |= KeyModifiers::SHIFT;
+                if !mod_labels.contains(&"Shift") {
+                    mod_labels.push("Shift");
+                }
+            }
+            other => anyhow::bail!("unknown modifier '{other}' in prefix '{spec}'"),
+        }
+    }
+
+    let key_part = parts[parts.len() - 1];
+    let lower = key_part.to_ascii_lowercase();
+    let (code, key_label) = match lower.as_str() {
+        "space" => (KeyCode::Char(' '), "Space".to_string()),
+        "tab" => (KeyCode::Tab, "Tab".to_string()),
+        "enter" | "return" => (KeyCode::Enter, "Enter".to_string()),
+        "esc" | "escape" => (KeyCode::Esc, "Esc".to_string()),
+        _ if lower.starts_with('f') && lower[1..].parse::<u8>().is_ok() => {
+            let n = lower[1..].parse::<u8>()?;
+            if !(1..=12).contains(&n) {
+                anyhow::bail!("function key out of range in prefix '{spec}'");
+            }
+            (KeyCode::F(n), format!("F{n}"))
+        }
+        _ => {
+            let mut chars = key_part.chars();
+            let Some(ch) = chars.next() else {
+                anyhow::bail!("missing key in prefix '{spec}'");
+            };
+            if chars.next().is_some() {
+                anyhow::bail!("unsupported key '{key_part}' in prefix '{spec}'");
+            }
+            let lower_ch = ch.to_ascii_lowercase();
+            (KeyCode::Char(lower_ch), lower_ch.to_ascii_uppercase().to_string())
+        }
+    };
+
+    let mut label = mod_labels.join("+");
+    if !label.is_empty() {
+        label.push('+');
+    }
+    label.push_str(&key_label);
+
+    Ok(PrefixKey {
+        code,
+        modifiers: mods,
+        label,
+    })
+}
+
+fn build_base_hosts(
+    settings: Option<&Settings>,
+    tui_config: &TuiConfig,
+    cli_endpoint: Option<&str>,
+) -> Vec<HostEntry> {
+    let mut hosts = Vec::new();
+    let mut seen = HashSet::new();
+
+    let mut push_host = |label: String, endpoint: String, source: &'static str| {
+        if endpoint.trim().is_empty() {
+            return;
+        }
+        let canon = canonical_endpoint(&endpoint);
+        if seen.insert(canon) {
+            hosts.push(HostEntry {
+                label,
+                endpoint,
+                source,
+            });
+        }
+    };
+
+    if let Some(ep) = cli_endpoint {
+        push_host(host_label_from_endpoint(ep), ep.to_string(), "cli");
+    }
+
+    if let Some(settings) = settings {
+        for h in &settings.hosts {
+            push_host(h.label.clone(), h.endpoint.clone(), "saved");
+        }
+    }
+
+    for h in &tui_config.hosts {
+        push_host(h.label.clone(), h.endpoint.clone(), "tui");
+    }
+
+    let local_ep = transport::local_endpoint();
+    push_host("Local".into(), local_ep, "local");
+
+    hosts
+}
+
+fn host_label_from_endpoint(endpoint: &str) -> String {
+    if endpoint.starts_with("npipe://") || endpoint.starts_with("unix://") {
+        return "Local".into();
+    }
+    endpoint
+        .split("://")
+        .nth(1)
+        .unwrap_or(endpoint)
+        .split('/')
+        .next()
+        .unwrap_or(endpoint)
+        .to_string()
+}
+
+fn resolve_initial_host(args: &Args, base_hosts: &[HostEntry]) -> Result<(String, String)> {
+    if let Some(ep) = &args.endpoint {
+        let label = base_hosts
+            .iter()
+            .find(|h| canonical_endpoint(&h.endpoint) == canonical_endpoint(ep))
+            .map(|h| h.label.clone())
+            .unwrap_or_else(|| host_label_from_endpoint(ep));
+        return Ok((ep.clone(), label));
+    }
+
+    if let Some(target) = &args.host {
+        let needle = target.trim().to_ascii_lowercase();
+        if let Some(found) = base_hosts.iter().find(|h| {
+            h.label.to_ascii_lowercase() == needle
+                || canonical_endpoint(&h.endpoint).to_ascii_lowercase() == needle
+                || h.endpoint.to_ascii_lowercase() == needle
+        }) {
+            return Ok((found.endpoint.clone(), found.label.clone()));
+        }
+        anyhow::bail!(
+            "host '{target}' not found in saved hosts (available: {})",
+            base_hosts
+                .iter()
+                .map(|h| h.label.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+
+    if let Ok(ep) = std::env::var("REX_SERVER")
+        && !ep.trim().is_empty()
+    {
+        let label = base_hosts
+            .iter()
+            .find(|h| canonical_endpoint(&h.endpoint) == canonical_endpoint(&ep))
+            .map(|h| h.label.clone())
+            .unwrap_or_else(|| host_label_from_endpoint(&ep));
+        return Ok((ep, label));
+    }
+
+    let ep = transport::local_endpoint();
+    let label = base_hosts
+        .iter()
+        .find(|h| canonical_endpoint(&h.endpoint) == canonical_endpoint(&ep))
+        .map(|h| h.label.clone())
+        .unwrap_or_else(|| "Local".into());
+    Ok((ep, label))
+}
+
+fn run_list_mode(endpoint: &str, host_label: &str, json_output: bool) -> Result<()> {
+    let host = HostConnection::spawn(endpoint.to_string(), None, None, None, false, None);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut connected_at: Option<Instant> = None;
+
+    loop {
+        let (connected, status, sessions_snapshot) = {
+            let model = host.model.lock().expect("host model");
+            let list: Vec<(String, String, usize, bool)> = model
+                .sessions
+                .iter()
+                .map(|s| {
+                    let windows = model
+                        .views
+                        .get(&s.session_id)
+                        .map_or(0, |v| v.windows.len());
+                    let active = model.selected.as_deref() == Some(s.session_id.as_str());
+                    (
+                        s.session_id.clone(),
+                        if s.label.is_empty() {
+                            s.session_id.clone()
+                        } else {
+                            s.label.clone()
+                        },
+                        windows,
+                        active,
+                    )
+                })
+                .collect();
+            (model.connected, model.status.clone(), list)
+        };
+
+        if connected {
+            let since = *connected_at.get_or_insert_with(Instant::now);
+            if !sessions_snapshot.is_empty() || since.elapsed() >= Duration::from_millis(250) {
+                if json_output {
+                    let items: Vec<_> = sessions_snapshot
+                        .iter()
+                        .map(|(id, label, windows, active)| {
+                            json!({
+                                "session_id": id,
+                                "label": label,
+                                "windows": windows,
+                                "active": active,
+                            })
+                        })
+                        .collect();
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "host": host_label,
+                            "endpoint": endpoint,
+                            "sessions": items,
+                        }))?
+                    );
+                } else if sessions_snapshot.is_empty() {
+                    println!("No sessions on {host_label} ({endpoint})");
+                } else {
+                    println!("{:<18} {:<24} {}", "SESSION ID", "LABEL", "TABS");
+                    for (id, label, windows, active) in sessions_snapshot {
+                        let mark = if active { "*" } else { " " };
+                        println!("{mark}{:<17} {:<24} {}", id, label, windows);
+                    }
+                }
+                return Ok(());
+            }
+        }
+
+        if Instant::now() >= deadline {
+            anyhow::bail!("timed out connecting to {host_label} ({endpoint}): {status}");
+        }
+
+        let _ = host
+            .wake
+            .recv_timeout(Duration::from_millis(50));
+    }
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let endpoint = args
-        .endpoint
-        .or_else(|| std::env::var("REX_SERVER").ok().filter(|v| !v.is_empty()))
-        .unwrap_or_else(transport::local_endpoint);
+    let tui_config = TuiConfig::load();
+    let settings = Settings::load_default().ok().map(|(s, _)| s);
+    let base_hosts = build_base_hosts(
+        settings.as_ref(),
+        &tui_config,
+        args.endpoint.as_deref(),
+    );
+    let (endpoint, host_label) = resolve_initial_host(&args, &base_hosts)?;
+
+    if args.list || matches!(args.cmd, Some(CliCommand::Ls)) {
+        return run_list_mode(&endpoint, &host_label, args.json);
+    }
+
+    let prefix_spec = args
+        .prefix
+        .or_else(|| std::env::var("REX_TUI_PREFIX").ok().filter(|v| !v.trim().is_empty()))
+        .or(tui_config.prefix)
+        .unwrap_or_else(|| "ctrl+b".into());
+    let prefix = parse_prefix_spec(&prefix_spec)?;
+
     let create = args.new.map(|label| NewSession {
         label: Some(label),
         ..Default::default()
@@ -195,7 +591,7 @@ fn main() -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
-    let host = HostConnection::spawn(
+    let mut host = HostConnection::spawn(
         endpoint.clone(),
         args.session,
         create,
@@ -203,20 +599,42 @@ fn main() -> Result<()> {
         true,
         None,
     );
+    let _ = host.commands.send(HostCommand::WatchSharedHosts);
 
-    let mut state = TuiState::new();
-    let res = run_loop(&mut terminal, &host, &endpoint, &mut state);
+    let mut state = TuiState::new(prefix, base_hosts, endpoint, host_label);
+    let res = run_loop(&mut terminal, &mut host, &mut state);
     drop(host);
     res
 }
 
 fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
-    host: &HostConnection,
-    endpoint: &str,
+    host: &mut HostConnection,
     state: &mut TuiState,
 ) -> Result<()> {
     while !state.should_quit {
+        if let Some(target) = state.pending_switch.take() {
+            *host = HostConnection::spawn(
+                target.endpoint.clone(),
+                None,
+                None,
+                None,
+                true,
+                None,
+            );
+            let _ = host.commands.send(HostCommand::WatchSharedHosts);
+            state.current_endpoint = target.endpoint;
+            state.current_host_label = target.label.clone();
+            state.last_sizes.clear();
+            state.last_rects.clear();
+            state.copy_mode = None;
+            state.search = None;
+            state.confirm_close = None;
+            state.session_picker = None;
+            state.host_switcher = None;
+            state.copy_notice = Some(format!("Switched to {}", target.label));
+        }
+
         while host.wake.try_recv().is_ok() {}
 
         let term_size = terminal.size()?;
@@ -244,7 +662,8 @@ fn run_loop(
             .map(|p| (p.block_id.clone(), p.rect))
             .collect();
 
-        terminal.draw(|f| render(f, &snap, endpoint, state))?;
+        let endpoint_display = state.current_endpoint.clone();
+        terminal.draw(|f| render(f, &snap, &endpoint_display, state))?;
 
         if event::poll(Duration::from_millis(25))? {
             match event::read()? {
@@ -253,6 +672,7 @@ fn run_loop(
                 }
                 Event::Paste(text) => {
                     if state.session_picker.is_none()
+                        && state.host_switcher.is_none()
                         && state.confirm_close.is_none()
                         && let Some(block) = &snap.focused_block
                         && let Some(session) = &snap.session_id
@@ -307,6 +727,21 @@ fn capture_snapshot(host: &HostConnection, area: Rect) -> Snapshot {
             },
         })
         .collect();
+
+    let shared_hosts = match &model.shared {
+        SharedHostState::Loaded(list) => list
+            .hosts
+            .iter()
+            .filter_map(|h| {
+                h.first_valid_endpoint().map(|endpoint| HostEntry {
+                    label: h.label.clone(),
+                    endpoint,
+                    source: "shared",
+                })
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
 
     let active_window_id = session_id
         .as_deref()
@@ -402,6 +837,7 @@ fn capture_snapshot(host: &HostConnection, area: Rect) -> Snapshot {
         session_id,
         session_label,
         sessions,
+        shared_hosts,
         active_window_id,
         tabs,
         panes,
@@ -507,6 +943,7 @@ fn render(
             if let Some(frame) = &pane.frame {
                 let show_cursor = pane.focused
                     && state.session_picker.is_none()
+                    && state.host_switcher.is_none()
                     && state.confirm_close.is_none();
                 render_vt_frame(f, frame, content, show_cursor);
             } else {
@@ -521,6 +958,10 @@ fn render(
 
     if let Some(picker_state) = &mut state.session_picker {
         render_session_picker(f, snap, picker_state, main_area);
+    }
+
+    if let Some(switcher) = &mut state.host_switcher {
+        render_host_switcher(f, switcher, &state.current_endpoint, main_area);
     }
 
     if let Some(confirm) = &state.confirm_close {
@@ -689,7 +1130,7 @@ fn render_status_bar(
     let mut spans = Vec::new();
     if state.prefix_active {
         spans.push(Span::styled(
-            " PREFIX ",
+            format!(" {} ", state.prefix.label),
             Style::default()
                 .fg(Color::Black)
                 .bg(Color::Yellow)
@@ -744,7 +1185,10 @@ fn render_status_bar(
         ));
     }
 
-    spans.push(Span::raw(format!(" {} ", snap.session_label)));
+    spans.push(Span::raw(format!(
+        " [{}] {} ",
+        state.current_host_label, snap.session_label
+    )));
 
     for (i, tab) in snap.tabs.iter().enumerate() {
         let style = if tab.active {
@@ -760,7 +1204,7 @@ fn render_status_bar(
     }
 
     let right_text = if state.prefix_active {
-        "%:split  \":vsplit  [:copy  /:search  t:tab  x:close  z:zoom  q:quit"
+        "%:split  \":vsplit  [:copy  /:search  H:hosts  t:tab  x:close  z:zoom  q:quit"
     } else if state.copy_mode.is_some() {
         "hjkl/wb0$:move  v/V/C-v:sel  y:yank  /:search  n/N:match  q/Esc:exit"
     } else if let Some(notice) = state.copy_notice.as_deref().or(snap.notice.as_deref()) {
@@ -829,6 +1273,79 @@ fn render_session_picker(
     f.render_stateful_widget(list, popup, picker_state);
 }
 
+fn render_host_switcher(
+    f: &mut ratatui::Frame<'_>,
+    switcher: &mut HostSwitcherState,
+    current_endpoint: &str,
+    area: Rect,
+) {
+    if let Some(input) = &switcher.custom_input {
+        let width = area.width.min(68).max(32);
+        let height = 5.min(area.height);
+        let popup = Rect::new(
+            area.x + (area.width.saturating_sub(width)) / 2,
+            area.y + (area.height.saturating_sub(height)) / 2,
+            width,
+            height,
+        );
+        f.render_widget(Clear, popup);
+        let text = vec![
+            Line::from(format!("> {input}_")),
+            Line::from(Span::styled(
+                "Enter: connect (https://, ssh://, unix://, npipe://)   Esc: back",
+                Style::default().fg(Color::DarkGray),
+            )),
+        ];
+        let dialog = Paragraph::new(text).block(
+            Block::default()
+                .title(" Connect to Endpoint ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan)),
+        );
+        f.render_widget(dialog, popup);
+        return;
+    }
+
+    let width = area.width.min(72).max(32);
+    let height = area.height.min((switcher.hosts.len() as u16 + 4).max(6));
+    let popup = Rect::new(
+        area.x + (area.width.saturating_sub(width)) / 2,
+        area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    );
+    f.render_widget(Clear, popup);
+
+    let active_canon = canonical_endpoint(current_endpoint);
+    let items: Vec<ListItem> = switcher
+        .hosts
+        .iter()
+        .map(|h| {
+            let mark = if canonical_endpoint(&h.endpoint) == active_canon {
+                "* "
+            } else {
+                "  "
+            };
+            ListItem::new(format!("{mark}{:<16} [{}]  {}", h.label, h.source, h.endpoint))
+        })
+        .collect();
+
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .title(" Hosts (Enter: switch, a: add endpoint, Esc: close) ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan)),
+        )
+        .highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        );
+    f.render_stateful_widget(list, popup, &mut switcher.list);
+}
+
 fn render_close_confirm(f: &mut ratatui::Frame<'_>, confirm: &CloseConfirm, area: Rect) {
     let prompt = match confirm {
         CloseConfirm::Pane { block, .. } => format!("Close pane {block}?"),
@@ -873,6 +1390,80 @@ fn handle_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key:
             _ => {
                 state.confirm_close = Some(confirm);
             }
+        }
+        return;
+    }
+
+    if let Some(switcher) = &mut state.host_switcher {
+        if let Some(input) = &mut switcher.custom_input {
+            match key.code {
+                KeyCode::Esc => {
+                    switcher.custom_input = None;
+                }
+                KeyCode::Enter => {
+                    let ep = input.trim().to_string();
+                    if !ep.is_empty() {
+                        let entry = HostEntry {
+                            label: host_label_from_endpoint(&ep),
+                            endpoint: ep,
+                            source: "custom",
+                        };
+                        if !state
+                            .base_hosts
+                            .iter()
+                            .any(|h| canonical_endpoint(&h.endpoint) == canonical_endpoint(&entry.endpoint))
+                        {
+                            state.base_hosts.push(entry.clone());
+                        }
+                        state.pending_switch = Some(entry);
+                    }
+                    state.host_switcher = None;
+                }
+                KeyCode::Backspace => {
+                    input.pop();
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    input.push(c);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                state.host_switcher = None;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                let len = switcher.hosts.len();
+                if len > 0 {
+                    let next = switcher.list.selected().map_or(0, |i| i.saturating_sub(1));
+                    switcher.list.select(Some(next));
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let len = switcher.hosts.len();
+                if len > 0 {
+                    let next = switcher.list.selected().map_or(0, |i| (i + 1).min(len - 1));
+                    switcher.list.select(Some(next));
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(idx) = switcher.list.selected()
+                    && let Some(entry) = switcher.hosts.get(idx).cloned()
+                {
+                    if canonical_endpoint(&entry.endpoint)
+                        != canonical_endpoint(&state.current_endpoint)
+                    {
+                        state.pending_switch = Some(entry);
+                    }
+                }
+                state.host_switcher = None;
+            }
+            KeyCode::Char('a') | KeyCode::Char('c') => {
+                switcher.custom_input = Some(String::new());
+            }
+            _ => {}
         }
         return;
     }
@@ -975,6 +1566,21 @@ fn handle_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key:
             KeyCode::Char('/') => enter_search(host, snap, state, true),
             KeyCode::PageUp => scroll_focused(host, snap, -12),
             KeyCode::PageDown => scroll_focused(host, snap, 12),
+            KeyCode::Char('H') => {
+                let hosts = state.merged_hosts(&snap.shared_hosts);
+                let active_canon = canonical_endpoint(&state.current_endpoint);
+                let selected = hosts
+                    .iter()
+                    .position(|h| canonical_endpoint(&h.endpoint) == active_canon)
+                    .or_else(|| (!hosts.is_empty()).then_some(0));
+                let mut list = ListState::default();
+                list.select(selected);
+                state.host_switcher = Some(HostSwitcherState {
+                    list,
+                    hosts,
+                    custom_input: None,
+                });
+            }
             KeyCode::Char('s') => {
                 let mut list = ListState::default();
                 let current_idx = snap
@@ -1027,22 +1633,15 @@ fn handle_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key:
             KeyCode::Down | KeyCode::Char('j') => focus_neighbour(host, snap, 1),
             KeyCode::Up | KeyCode::Char('k') => focus_neighbour(host, snap, 2),
             KeyCode::Right | KeyCode::Char('l') => focus_neighbour(host, snap, 3),
-            KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            _ if key.code == state.prefix.code && key.modifiers == state.prefix.modifiers => {
                 send_key_to_focused(host, snap, key);
-            }
-            KeyCode::Char('b') => {
-                send_key_to_focused(
-                    host,
-                    snap,
-                    KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
-                );
             }
             _ => {}
         }
         return;
     }
 
-    if key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::CONTROL {
+    if key.code == state.prefix.code && key.modifiers == state.prefix.modifiers {
         state.prefix_active = true;
         return;
     }
@@ -1198,7 +1797,10 @@ fn cycle_pane(host: &HostConnection, snap: &Snapshot) {
 }
 
 fn handle_mouse(host: &HostConnection, snap: &Snapshot, state: &TuiState, mouse: MouseEvent) {
-    if state.session_picker.is_some() || state.confirm_close.is_some() {
+    if state.session_picker.is_some()
+        || state.host_switcher.is_some()
+        || state.confirm_close.is_some()
+    {
         return;
     }
     let Some(session) = &snap.session_id else {
