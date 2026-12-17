@@ -20,8 +20,8 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
 };
 use rex_rune::{
-    connection::{Command, HostCommand, HostConnection, NewSession},
-    layout,
+    connection::{Command, HostCommand, HostConnection, HumanClose, NewSession},
+    layout::{self, Side},
     terminal::{Cell, Frame},
     transport,
 };
@@ -105,14 +105,31 @@ struct Snapshot {
     session_id: Option<String>,
     session_label: String,
     sessions: Vec<SessionSummary>,
+    active_window_id: Option<String>,
     tabs: Vec<TabSummary>,
     panes: Vec<PaneView>,
     focused_block: Option<String>,
+    zoomed: bool,
+    /// Neighbour block IDs in order: [Left, Down, Up, Right].
+    neighbours: [Option<String>; 4],
+}
+
+enum CloseConfirm {
+    Pane {
+        session: String,
+        block: String,
+    },
+    Tab {
+        session: String,
+        window: String,
+        label: String,
+    },
 }
 
 struct TuiState {
     prefix_active: bool,
     session_picker: Option<ListState>,
+    confirm_close: Option<CloseConfirm>,
     last_sizes: HashMap<String, (u16, u16)>,
     last_rects: Vec<(String, Rect)>,
     should_quit: bool,
@@ -123,6 +140,7 @@ impl TuiState {
         Self {
             prefix_active: false,
             session_picker: None,
+            confirm_close: None,
             last_sizes: HashMap::new(),
             last_rects: Vec::new(),
             should_quit: false,
@@ -190,6 +208,7 @@ fn run_loop(
                 }
                 Event::Paste(text) => {
                     if state.session_picker.is_none()
+                        && state.confirm_close.is_none()
                         && let Some(block) = &snap.focused_block
                         && let Some(session) = &snap.session_id
                     {
@@ -271,9 +290,12 @@ fn capture_snapshot(host: &HostConnection, area: Rect) -> Snapshot {
 
     let mut panes = Vec::new();
     let mut focused_block = None;
+    let mut zoomed = false;
+    let mut neighbours = [None, None, None, None];
 
     if let Some(window) = model.window() {
         focused_block = window.focused_block_id.clone();
+        zoomed = window.zoomed_block_id.is_some();
         let (placements, _) = layout::placements(window, None);
         let multi = placements.len() > 1;
         for placement in placements {
@@ -304,6 +326,14 @@ fn capture_snapshot(host: &HostConnection, area: Rect) -> Snapshot {
                 first.focused = true;
             }
         }
+        if let Some(block) = &focused_block {
+            neighbours = [
+                layout::neighbour(window, block, Side::Left),
+                layout::neighbour(window, block, Side::Down),
+                layout::neighbour(window, block, Side::Up),
+                layout::neighbour(window, block, Side::Right),
+            ];
+        }
     }
 
     Snapshot {
@@ -313,9 +343,12 @@ fn capture_snapshot(host: &HostConnection, area: Rect) -> Snapshot {
         session_id,
         session_label,
         sessions,
+        active_window_id,
         tabs,
         panes,
         focused_block,
+        zoomed,
+        neighbours,
     }
 }
 
@@ -412,7 +445,10 @@ fn render(
             };
 
             if let Some(frame) = &pane.frame {
-                render_vt_frame(f, frame, content, pane.focused && state.session_picker.is_none());
+                let show_cursor = pane.focused
+                    && state.session_picker.is_none()
+                    && state.confirm_close.is_none();
+                render_vt_frame(f, frame, content, show_cursor);
             } else {
                 let loading = Paragraph::new("Attaching terminal stream...")
                     .style(Style::default().fg(Color::DarkGray));
@@ -425,6 +461,10 @@ fn render(
 
     if let Some(picker_state) = &mut state.session_picker {
         render_session_picker(f, snap, picker_state, main_area);
+    }
+
+    if let Some(confirm) = &state.confirm_close {
+        render_close_confirm(f, confirm, main_area);
     }
 }
 
@@ -548,6 +588,16 @@ fn render_status_bar(
         ));
     }
 
+    if snap.zoomed {
+        spans.push(Span::styled(
+            " ZOOM ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
     spans.push(Span::raw(format!(" {} ", snap.session_label)));
 
     for (i, tab) in snap.tabs.iter().enumerate() {
@@ -564,7 +614,7 @@ fn render_status_bar(
     }
 
     let right_text = if state.prefix_active {
-        "q:quit  s:sessions  n/p:tab  o:pane  c:new  Ctrl-B:send"
+        "%:split-h  \":split-v  t:tab  x:close  z:zoom  1-9:tab  hjkl:pane  s:sess  q:quit"
     } else if let Some(notice) = &snap.notice {
         notice.as_str()
     } else {
@@ -631,7 +681,54 @@ fn render_session_picker(
     f.render_stateful_widget(list, popup, picker_state);
 }
 
+fn render_close_confirm(f: &mut ratatui::Frame<'_>, confirm: &CloseConfirm, area: Rect) {
+    let prompt = match confirm {
+        CloseConfirm::Pane { block, .. } => format!("Close pane {block}?"),
+        CloseConfirm::Tab { label, .. } => format!("Close tab \"{label}\"?"),
+    };
+    let width = area.width.min((prompt.len() as u16 + 10).max(38)).max(24);
+    let height = 5.min(area.height);
+    let popup = Rect::new(
+        area.x + (area.width.saturating_sub(width)) / 2,
+        area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    );
+    f.render_widget(Clear, popup);
+
+    let text = vec![
+        Line::from(Span::styled(
+            prompt,
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            "y / Enter: confirm   n / Esc: cancel",
+            Style::default().fg(Color::DarkGray),
+        )),
+    ];
+    let dialog = Paragraph::new(text).block(
+        Block::default()
+            .title(" Confirm Close ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Red)),
+    );
+    f.render_widget(dialog, popup);
+}
+
 fn handle_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key: KeyEvent) {
+    if let Some(confirm) = state.confirm_close.take() {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                send_close(host, confirm);
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => {}
+            _ => {
+                state.confirm_close = Some(confirm);
+            }
+        }
+        return;
+    }
+
     if let Some(picker) = &mut state.session_picker {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
@@ -693,9 +790,42 @@ fn handle_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key:
                     shell: None,
                 });
             }
+            KeyCode::Char('%') => split_pane(host, snap, "horizontal"),
+            KeyCode::Char('"') => split_pane(host, snap, "vertical"),
+            KeyCode::Char('t') => new_tab(host, snap),
+            KeyCode::Char('z') => toggle_zoom(host, snap),
+            KeyCode::Char('x') => {
+                if let (Some(session), Some(block)) = (&snap.session_id, &snap.focused_block) {
+                    state.confirm_close = Some(CloseConfirm::Pane {
+                        session: session.clone(),
+                        block: block.clone(),
+                    });
+                }
+            }
+            KeyCode::Char('&') => {
+                if let (Some(session), Some(window)) = (&snap.session_id, &snap.active_window_id) {
+                    let label = snap
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == *window)
+                        .map_or_else(|| "tab".into(), |t| t.label.clone());
+                    state.confirm_close = Some(CloseConfirm::Tab {
+                        session: session.clone(),
+                        window: window.clone(),
+                        label,
+                    });
+                }
+            }
             KeyCode::Char('n') => cycle_tab(host, snap, 1),
             KeyCode::Char('p') => cycle_tab(host, snap, -1),
+            KeyCode::Char(d @ '1'..='9') => {
+                select_tab(host, snap, (d as u8 - b'1') as usize);
+            }
             KeyCode::Char('o') => cycle_pane(host, snap),
+            KeyCode::Left | KeyCode::Char('h') => focus_neighbour(host, snap, 0),
+            KeyCode::Down | KeyCode::Char('j') => focus_neighbour(host, snap, 1),
+            KeyCode::Up | KeyCode::Char('k') => focus_neighbour(host, snap, 2),
+            KeyCode::Right | KeyCode::Char('l') => focus_neighbour(host, snap, 3),
             KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 send_key_to_focused(host, snap, key);
             }
@@ -717,6 +847,114 @@ fn handle_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key:
     }
 
     send_key_to_focused(host, snap, key);
+}
+
+fn split_pane(host: &HostConnection, snap: &Snapshot, direction: &str) {
+    let Some(session) = &snap.session_id else {
+        return;
+    };
+    let Some(block) = &snap.focused_block else {
+        return;
+    };
+    let payload = json!({
+        "session_id": session,
+        "anchor_id": block,
+        "direction": direction,
+        "side": "after",
+        "layout": layout::shell_layout(None, None),
+        "focus": true,
+    });
+    let _ = host.commands.send(HostCommand::NewTerminal {
+        method: "session.new_split".into(),
+        payload,
+        cwd_from: block.clone(),
+    });
+}
+
+fn new_tab(host: &HostConnection, snap: &Snapshot) {
+    let Some(session) = &snap.session_id else {
+        return;
+    };
+    let payload = json!({
+        "session_id": session,
+        "window_label": rex_rune::connection::DEFAULT_TAB_LABEL,
+        "layout": layout::shell_layout(None, None),
+        "focus": true,
+    });
+    let cmd = match &snap.focused_block {
+        Some(block) => HostCommand::NewTerminal {
+            method: "session.new_window".into(),
+            payload,
+            cwd_from: block.clone(),
+        },
+        None => HostCommand::Request {
+            method: "session.new_window".into(),
+            payload,
+        },
+    };
+    let _ = host.commands.send(cmd);
+}
+
+fn toggle_zoom(host: &HostConnection, snap: &Snapshot) {
+    let Some(session) = &snap.session_id else {
+        return;
+    };
+    let Some(block) = &snap.focused_block else {
+        return;
+    };
+    let _ = host.commands.send(HostCommand::Request {
+        method: "session.zoom_block".into(),
+        payload: json!({
+            "session_id": session,
+            "block_id": block,
+            "zoomed": !snap.zoomed,
+        }),
+    });
+}
+
+fn send_close(host: &HostConnection, confirm: CloseConfirm) {
+    let (kind, payload) = match confirm {
+        CloseConfirm::Pane { session, block } => (
+            HumanClose::Pane,
+            json!({"session_id": session, "block_id": block}),
+        ),
+        CloseConfirm::Tab {
+            session, window, ..
+        } => (
+            HumanClose::Tab,
+            json!({"session_id": session, "window_id": window}),
+        ),
+    };
+    let _ = host.commands.send(HostCommand::Close {
+        kind,
+        payload,
+        epoch: None,
+        undo_for_secs: None,
+    });
+}
+
+fn select_tab(host: &HostConnection, snap: &Snapshot, index: usize) {
+    let Some(session) = &snap.session_id else {
+        return;
+    };
+    if let Some(tab) = snap.tabs.get(index) {
+        let _ = host.commands.send(HostCommand::Request {
+            method: "session.focus_window".into(),
+            payload: json!({"session_id": session, "window_id": tab.id}),
+        });
+    }
+}
+
+fn focus_neighbour(host: &HostConnection, snap: &Snapshot, dir_idx: usize) {
+    let Some(session) = &snap.session_id else {
+        return;
+    };
+    if let Some(target) = snap.neighbours.get(dir_idx).and_then(|n| n.as_ref()) {
+        let _ = host.commands.send(HostCommand::Request {
+            method: "session.focus_block".into(),
+            payload: json!({"session_id": session, "block_id": target}),
+        });
+    }
 }
 
 fn cycle_tab(host: &HostConnection, snap: &Snapshot, delta: isize) {
@@ -759,7 +997,7 @@ fn cycle_pane(host: &HostConnection, snap: &Snapshot) {
 }
 
 fn handle_mouse(host: &HostConnection, snap: &Snapshot, state: &TuiState, mouse: MouseEvent) {
-    if state.session_picker.is_some() {
+    if state.session_picker.is_some() || state.confirm_close.is_some() {
         return;
     }
     let Some(session) = &snap.session_id else {
