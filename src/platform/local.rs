@@ -8,20 +8,124 @@ pub fn env_endpoint() -> Option<String> {
         .filter(|s| !s.trim().is_empty())
 }
 
-/// The endpoint of this user's own server: nonblank `REX_SERVER`, else the socket the Rex
-/// server makes by default on Unix. Windows keeps a valid but unsupported placeholder.
+/// The endpoint of this user's own server: nonblank `REX_SERVER`, else the socket or named
+/// pipe the Rex server makes by default on this platform.
 ///
-/// | Platform | Socket |
+/// | Platform | Socket / Pipe |
 /// | --- | --- |
 /// | Linux and other Unix | `$XDG_RUNTIME_DIR/rex/server.sock`, else `/run/user/<uid>/rex/server.sock` |
 /// | macOS | `~/Library/Application Support/rex/server.sock` |
-/// | Windows | `unix:///rex/server.sock` (unsupported placeholder) |
+/// | Windows | `npipe:////./pipe/rex-<SID>` |
 pub fn default_endpoint() -> String {
     env_endpoint().unwrap_or_else(default_socket_endpoint)
 }
 
 pub fn default_socket_endpoint() -> String {
+    #[cfg(windows)]
+    {
+        if let Some(sid) = current_user_sid() {
+            return format!("npipe:////./pipe/rex-{sid}");
+        }
+    }
     format!("unix://{}", default_socket().display())
+}
+
+/// Convert a `npipe://` endpoint (such as `npipe:////./pipe/rex-<SID>`) into a Windows named
+/// pipe path (`\\.\pipe\rex-<SID>`).
+pub fn parse_named_pipe_path(endpoint: &str) -> Option<String> {
+    let rest = endpoint.strip_prefix("npipe://")?;
+    let path = rest.replace('/', "\\");
+    let suffix = path
+        .strip_prefix(r"\\.\pipe\")
+        .or_else(|| path.strip_prefix(r"\\?\pipe\"))?;
+    if suffix.is_empty() || suffix.chars().any(char::is_control) {
+        return None;
+    }
+    Some(path)
+}
+
+#[cfg(windows)]
+fn current_user_sid() -> Option<String> {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+
+    #[repr(C)]
+    struct TokenUser {
+        user: SidAndAttributes,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(object: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+        fn LocalFree(mem: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+    }
+
+    unsafe {
+        let mut token: *mut c_void = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let mut needed: u32 = 0;
+        GetTokenInformation(token, TOKEN_USER_CLASS, null_mut(), 0, &mut needed);
+        if needed == 0 || GetLastError() != ERROR_INSUFFICIENT_BUFFER {
+            CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_USER_CLASS,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        );
+        CloseHandle(token);
+        if ok == 0 {
+            return None;
+        }
+        let token_user = &*(buf.as_ptr().cast::<TokenUser>());
+        let mut wide: *mut u16 = null_mut();
+        if ConvertSidToStringSidW(token_user.user.sid, &mut wide) == 0 || wide.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *wide.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(wide, len);
+        let sid = String::from_utf16_lossy(slice);
+        LocalFree(wide.cast());
+        (!sid.is_empty()).then_some(sid)
+    }
 }
 
 /// The socket of this user's own server on Unix, whatever `REX_SERVER` says: the one a
@@ -58,6 +162,34 @@ pub async fn connect(path: &std::path::Path) -> anyhow::Result<Box<dyn crate::tr
     {
         let _ = path;
         anyhow::bail!("Unix sockets are not available on Windows yet; add an https:// host")
+    }
+}
+
+/// Open a local Windows named pipe (`npipe:////./pipe/...`).
+pub async fn connect_named_pipe(endpoint: &str) -> anyhow::Result<Box<dyn crate::transport::Io>> {
+    #[cfg(windows)]
+    {
+        const ERROR_PIPE_BUSY: i32 = 231;
+        let pipe_path = parse_named_pipe_path(endpoint)
+            .ok_or_else(|| anyhow::anyhow!("invalid Windows named pipe endpoint: {endpoint}"))?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match tokio::net::windows::named_pipe::ClientOptions::new().open(&pipe_path) {
+                Ok(client) => return Ok(Box::new(client)),
+                Err(err)
+                    if err.raw_os_error() == Some(ERROR_PIPE_BUSY)
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = endpoint;
+        anyhow::bail!("Windows named pipes are only available on Windows")
     }
 }
 
@@ -251,11 +383,20 @@ mod tests {
         );
         let endpoint = default_endpoint();
         crate::settings::validate_host("Local", &endpoint).unwrap();
+        if let Ok(env) = std::env::var("REX_SERVER")
+            && !env.trim().is_empty()
+        {
+            assert_eq!(endpoint, env);
+        } else {
+            let sid = current_user_sid().expect("current user SID");
+            assert_eq!(endpoint, format!("npipe:////./pipe/rex-{sid}"));
+        }
         assert_eq!(
-            endpoint,
-            std::env::var("REX_SERVER")
-                .unwrap_or_else(|_| format!("unix://{}", default_socket().display()))
+            parse_named_pipe_path("npipe:////./pipe/rex-S-1-5-21-1-2-3-1001").as_deref(),
+            Some(r"\\.\pipe\rex-S-1-5-21-1-2-3-1001")
         );
+        assert_eq!(parse_named_pipe_path("npipe:////./pipe/"), None);
+        assert_eq!(parse_named_pipe_path("unix:///rex/server.sock"), None);
     }
 
     #[cfg(unix)]

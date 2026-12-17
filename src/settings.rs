@@ -745,6 +745,25 @@ impl Settings {
         settings.hosts_read = value.get("hosts").is_some();
         // Points already, read as such where a point is a logical pixel.
         settings.font_size_unit = FontSizeUnit::Pt;
+        #[cfg(windows)]
+        {
+            let legacy_placeholder = format!(
+                "unix://{}",
+                crate::platform::local::default_socket().display()
+            );
+            let local_pipe = crate::platform::local::default_socket_endpoint();
+            for host in &mut settings.hosts {
+                if host.endpoint == legacy_placeholder {
+                    host.endpoint = local_pipe.clone();
+                }
+            }
+            if settings.last_host.as_deref() == Some(legacy_placeholder.as_str()) {
+                settings.last_host = Some(local_pipe.clone());
+            }
+            if let Some(session) = settings.sessions.remove(&legacy_placeholder) {
+                settings.sessions.entry(local_pipe).or_insert(session);
+            }
+        }
         for host in &mut settings.hosts {
             if host.label.trim().is_empty() {
                 host.label = if host.endpoint == crate::platform::local::default_socket_endpoint()
@@ -1400,6 +1419,11 @@ pub fn validate_host(label: &str, endpoint: &str) -> Result<()> {
     ensure!(!label.trim().is_empty(), "Enter a host name");
     if let Some(path) = endpoint.strip_prefix("unix://") {
         ensure!(path.starts_with('/'), "Unix socket paths must be absolute");
+    } else if endpoint.starts_with("npipe://") {
+        ensure!(
+            crate::platform::local::parse_named_pipe_path(endpoint).is_some(),
+            "Named pipe paths must start with npipe:////./pipe/"
+        );
     } else if crate::ssh::Target::parse(endpoint)?.is_none() {
         let url =
             url::Url::parse(endpoint).context("Use an https://, ssh:// or unix:// endpoint")?;
@@ -1422,6 +1446,7 @@ pub fn endpoint_label(endpoint: &str) -> String {
         return target.host;
     }
     if !endpoint.starts_with("unix://")
+        && !endpoint.starts_with("npipe://")
         && let Ok(url) = url::Url::parse(endpoint)
         && let Some(host) = url.host_str().filter(|h| !h.is_empty())
     {

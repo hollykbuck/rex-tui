@@ -42,7 +42,9 @@ pub(super) fn uptime(
 
 /// Rex accepts server changes only over its own Unix socket: here, or forwarded over SSH.
 pub(super) fn endpoint_is_local_or_ssh(endpoint: &str) -> bool {
-    endpoint.starts_with("unix://") || endpoint.starts_with("ssh://")
+    endpoint.starts_with("unix://")
+        || endpoint.starts_with("npipe://")
+        || endpoint.starts_with("ssh://")
 }
 
 impl Workspace {
@@ -288,6 +290,9 @@ pub(super) fn address(raw: &str) -> Option<String> {
     // Transport treats everything after unix:// as a literal path, including ? and #.
     if let Some(path) = raw.strip_prefix("unix://") {
         return path.starts_with('/').then(|| raw.to_owned());
+    }
+    if rex_rune::platform::local::parse_named_pipe_path(raw).is_some() {
+        return Some(raw.to_owned());
     }
     if let Ok(socket) = raw.parse::<std::net::SocketAddr>() {
         return Some(socket.to_string());

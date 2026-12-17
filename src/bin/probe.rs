@@ -69,8 +69,9 @@ async fn run() -> Result<()> {
             .next()
             .context("--version-only requires an explicit Unix endpoint")?;
         ensure!(
-            endpoint.starts_with("unix:///") && args.next().is_none(),
-            "expected one Unix endpoint"
+            (endpoint.starts_with("unix:///") || endpoint.starts_with("npipe://"))
+                && args.next().is_none(),
+            "expected one Unix or named pipe endpoint"
         );
         // This path only negotiates HELLO and reads server.version. It must not
         // attach to, select or create a session on the specified server.

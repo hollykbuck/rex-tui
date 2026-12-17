@@ -285,13 +285,13 @@ pub fn canonical_endpoint(endpoint: &str) -> String {
     let trimmed = endpoint.trim();
     if let Some((scheme, rest)) = trimmed.split_once("://") {
         let scheme_lower = scheme.to_ascii_lowercase();
-        if scheme_lower == "unix" {
+        if scheme_lower == "unix" || scheme_lower == "npipe" {
             let path = if rest == "/" {
                 "/"
             } else {
                 rest.trim_end_matches('/')
             };
-            return format!("unix://{path}");
+            return format!("{scheme_lower}://{path}");
         }
         if scheme_lower == "ssh" {
             // Lowercase scheme and host; keep user and socket path case-sensitive.

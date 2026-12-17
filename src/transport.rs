@@ -134,6 +134,9 @@ async fn io(endpoint: &str, url: &url::Url) -> Result<Box<dyn Io>> {
     if let Some(path) = endpoint.strip_prefix("unix://") {
         return crate::platform::local::connect(std::path::Path::new(path)).await;
     }
+    if endpoint.starts_with("npipe://") {
+        return crate::platform::local::connect_named_pipe(endpoint).await;
+    }
     let host = url.host_str().context("endpoint needs a host")?;
     let port = url
         .port_or_known_default()
@@ -242,7 +245,7 @@ fn request_for(
     tokio_tungstenite::tungstenite::handshake::client::Request,
     url::Url,
 )> {
-    let mut request_url = if endpoint.starts_with("unix://") {
+    let mut request_url = if endpoint.starts_with("unix://") || endpoint.starts_with("npipe://") {
         url::Url::parse("ws://localhost")?
     } else {
         let mut url = url::Url::parse(endpoint)?;

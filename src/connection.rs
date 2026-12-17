@@ -4180,7 +4180,7 @@ async fn run_host(
                             _ => None,
                         };
                         if let Some((epoch, action)) = pairing {
-                            pairing_change.start(&mut control, &mut server_reads, shared, epoch, action, ssh.is_some() || configured.starts_with("unix://")).await?;
+                            pairing_change.start(&mut control, &mut server_reads, shared, epoch, action, ssh.is_some() || configured.starts_with("unix://") || configured.starts_with("npipe://")).await?;
                             continue;
                         }
                         if let HostCommand::ResizeLayer {
