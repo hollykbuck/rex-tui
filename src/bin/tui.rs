@@ -2478,6 +2478,21 @@ fn send_key_to_focused(host: &HostConnection, snap: &Snapshot, key: KeyEvent) {
     let Some(block) = &snap.focused_block else {
         return;
     };
+    if let KeyCode::Char(c) = key.code
+        && !c.is_ascii()
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+    {
+        if key.kind != KeyEventKind::Release {
+            let _ = host.commands.send(HostCommand::Terminal {
+                session: session.clone(),
+                block: block.clone(),
+                command: Command::Paste(c.to_string()),
+            });
+        }
+        return;
+    }
     let Some(payload) = crossterm_key_payload(key) else {
         return;
     };
