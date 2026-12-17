@@ -26,6 +26,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
 };
 use rex_rune::{
+    chrome_theme::{BUILTINS as CHROME_BUILTINS, ChromeTheme},
     connection::{
         Command, HostCommand, HostConnection, HumanClose, NewSession,
         activity::{ProgramState, TerminalProgress},
@@ -36,11 +37,14 @@ use rex_rune::{
     hosts::{SharedHost, canonical_endpoint},
     layout::{self, Side},
     platform,
-    settings::{Host, Settings, terminal::CursorStyle as RexCursorStyle, validate_host},
+    settings::{
+        Host, Settings, TerminalThemeChoice, terminal::CursorStyle as RexCursorStyle, validate_host,
+    },
     terminal::{
         Cell, CursorShape, Frame,
         copy_mode::{CopyModeInput, CopyModeOp, CopyMotion, CopyUnit},
     },
+    terminal_theme::{BUILTIN_PREFIX, ThemeDirs, builtin as builtin_terminal_theme},
     transport,
 };
 use serde::{Deserialize, Serialize};
@@ -361,12 +365,99 @@ struct TabMenuState {
     renaming: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct TuiTheme {
+    ground: Color,
+    sidebar: Color,
+    popover: Color,
+    ink: Color,
+    muted: Color,
+    accent: Color,
+    accent2: Color,
+    live: Color,
+    warning: Color,
+    danger: Color,
+    on_accent: Color,
+    border_subtle: Color,
+}
+
+impl TuiTheme {
+    fn from_chrome(chrome: &ChromeTheme) -> Self {
+        let p = chrome.preset().palette;
+        Self {
+            ground: rgb_color(p.ground),
+            sidebar: rgb_color(p.sidebar),
+            popover: rgb_color(p.popover),
+            ink: rgb_color(p.ink),
+            muted: rgb_color(p.muted),
+            accent: rgb_color(p.accent),
+            accent2: rgb_color(p.accent2),
+            live: rgb_color(p.live),
+            warning: rgb_color(p.warning),
+            danger: rgb_color(p.danger),
+            on_accent: rgb_color(p.on_accent),
+            border_subtle: rgb_color(p.border_subtle.unwrap_or(p.muted)),
+        }
+    }
+}
+
+fn resolve_set_theme(settings: &Settings) -> Option<rexrs::api::terminal::SetTheme> {
+    let paired = settings.chrome_theme.preset().theme();
+    let dirs = ThemeDirs::from_env();
+    dirs.resolve(&settings.terminal_theme, &paired)
+        .ok()
+        .flatten()
+        .map(|t| t.args())
+}
+
+fn terminal_theme_label(choice: &TerminalThemeChoice) -> String {
+    match choice {
+        TerminalThemeChoice::FollowServer => "Follow server".into(),
+        TerminalThemeChoice::RexDefault => "Rex default".into(),
+        TerminalThemeChoice::FollowChrome => "Follow chrome".into(),
+        TerminalThemeChoice::Named(id) => builtin_terminal_theme(id)
+            .map(|b| b.name.to_string())
+            .unwrap_or_else(|| id.strip_prefix(BUILTIN_PREFIX).unwrap_or(id).to_string()),
+    }
+}
+
+fn cycle_chrome_theme(current: &ChromeTheme, delta: isize) -> ChromeTheme {
+    let len = CHROME_BUILTINS.len() as isize;
+    if len == 0 {
+        return ChromeTheme::default();
+    }
+    let idx = CHROME_BUILTINS
+        .iter()
+        .position(|b| &b.chrome == current)
+        .unwrap_or(0) as isize;
+    let next = (idx + delta).rem_euclid(len) as usize;
+    CHROME_BUILTINS[next].chrome.clone()
+}
+
+fn cycle_terminal_theme(current: &TerminalThemeChoice, delta: isize) -> TerminalThemeChoice {
+    let mut choices = Vec::with_capacity(3 + CHROME_BUILTINS.len());
+    choices.push(TerminalThemeChoice::FollowServer);
+    choices.push(TerminalThemeChoice::RexDefault);
+    choices.push(TerminalThemeChoice::FollowChrome);
+    for b in CHROME_BUILTINS {
+        choices.push(TerminalThemeChoice::Named(format!(
+            "{BUILTIN_PREFIX}{}",
+            b.id
+        )));
+    }
+    let len = choices.len() as isize;
+    let idx = choices.iter().position(|c| c == current).unwrap_or(0) as isize;
+    let next = (idx + delta).rem_euclid(len) as usize;
+    choices.swap_remove(next)
+}
+
 struct TuiState {
     prefix: PrefixKey,
     prefix_active: bool,
     tui_config: TuiConfig,
     settings: Settings,
     settings_path: PathBuf,
+    theme: TuiTheme,
     sidebar_focused: bool,
     sidebar_list: ListState,
     last_sidebar_rect: Option<Rect>,
@@ -405,12 +496,14 @@ impl TuiState {
         current_endpoint: String,
         current_host_label: String,
     ) -> Self {
+        let theme = TuiTheme::from_chrome(&settings.chrome_theme);
         Self {
             prefix,
             prefix_active: false,
             tui_config,
             settings,
             settings_path,
+            theme,
             sidebar_focused: false,
             sidebar_list: ListState::default(),
             last_sidebar_rect: None,
@@ -783,13 +876,14 @@ fn main() -> Result<()> {
         }
     });
 
+    let initial_theme = resolve_set_theme(&settings);
     let mut host = HostConnection::spawn(
         endpoint.clone(),
         initial_session,
         create,
         args.block,
         true,
-        None,
+        initial_theme,
     );
     if settings.sync_shared_hosts {
         let _ = host.commands.send(HostCommand::WatchSharedHosts);
@@ -821,13 +915,14 @@ fn run_loop(
                 .sessions
                 .get(&canonical_endpoint(&target.endpoint))
                 .cloned();
+            let switch_theme = resolve_set_theme(&state.settings);
             *host = HostConnection::spawn(
                 target.endpoint.clone(),
                 saved_session,
                 None,
                 None,
                 true,
-                None,
+                switch_theme,
             );
             if state.settings.sync_shared_hosts {
                 let _ = host.commands.send(HostCommand::WatchSharedHosts);
@@ -1227,16 +1322,16 @@ fn render(
         } else {
             format!("{} ({endpoint})", snap.status)
         };
-        let empty = Paragraph::new(msg).style(Style::default().fg(Color::Gray));
+        let empty = Paragraph::new(msg).style(Style::default().fg(state.theme.muted));
         f.render_widget(empty, main_area);
     } else {
         let multi = snap.panes.len() > 1;
         for pane in &snap.panes {
             let content = if multi {
                 let border_style = if pane.focused {
-                    Style::default().fg(Color::Cyan)
+                    Style::default().fg(state.theme.accent)
                 } else {
-                    Style::default().fg(Color::DarkGray)
+                    Style::default().fg(state.theme.border_subtle)
                 };
                 let block = Block::default()
                     .borders(Borders::ALL)
@@ -1253,7 +1348,7 @@ fn render(
                 render_vt_frame(f, frame, content, show_cursor);
             } else {
                 let loading = Paragraph::new("Attaching terminal stream...")
-                    .style(Style::default().fg(Color::DarkGray));
+                    .style(Style::default().fg(state.theme.muted));
                 f.render_widget(loading, content);
             }
         }
@@ -1266,7 +1361,7 @@ fn render(
     }
 
     if let Some(picker_state) = &mut state.session_picker {
-        render_session_picker(f, snap, picker_state, full_area);
+        render_session_picker(f, snap, picker_state, &state.theme, full_area);
     }
 
     if let Some(switcher) = &mut state.host_switcher {
@@ -1279,21 +1374,22 @@ fn render(
 
     if state.settings_modal.is_some() {
         let rows = settings_rows(state);
+        let theme = state.theme;
         if let Some(modal) = &mut state.settings_modal {
-            render_settings_modal(f, &rows, modal, full_area);
+            render_settings_modal(f, &rows, modal, &theme, full_area);
         }
     }
 
     if let Some(menu) = &mut state.tab_menu {
-        render_tab_menu(f, menu, full_area);
+        render_tab_menu(f, menu, &state.theme, full_area);
     }
 
     if state.help_open {
-        render_help_modal(f, &state.prefix.label, full_area);
+        render_help_modal(f, &state.prefix.label, &state.theme, full_area);
     }
 
     if let Some(confirm) = &state.confirm_close {
-        render_close_confirm(f, confirm, full_area);
+        render_close_confirm(f, confirm, &state.theme, full_area);
     }
 }
 
@@ -1443,15 +1539,18 @@ fn render_status_bar(
             Span::styled(
                 " SEARCH ",
                 Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Yellow)
+                    .fg(state.theme.on_accent)
+                    .bg(state.theme.warning)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::raw(format!(" /{}", search.query)),
-            Span::styled(stats, Style::default().fg(Color::Cyan)),
-            Span::styled(hint, Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!(" /{}", search.query),
+                Style::default().fg(state.theme.ink),
+            ),
+            Span::styled(stats, Style::default().fg(state.theme.accent)),
+            Span::styled(hint, Style::default().fg(state.theme.muted)),
         ]);
-        let bar = Paragraph::new(line).style(Style::default().bg(Color::Black));
+        let bar = Paragraph::new(line).style(Style::default().bg(state.theme.ground));
         f.render_widget(bar, area);
         return;
     }
@@ -1461,8 +1560,8 @@ fn render_status_bar(
         spans.push(Span::styled(
             format!(" {} ", state.prefix.label),
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Yellow)
+                .fg(state.theme.on_accent)
+                .bg(state.theme.warning)
                 .add_modifier(Modifier::BOLD),
         ));
     } else if let Some(cm) = &state.copy_mode {
@@ -1482,24 +1581,24 @@ fn render_status_bar(
         spans.push(Span::styled(
             unit_label,
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Magenta)
+                .fg(state.theme.on_accent)
+                .bg(state.theme.accent2)
                 .add_modifier(Modifier::BOLD),
         ));
     } else if snap.connected {
         spans.push(Span::styled(
             " REX ",
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
+                .fg(state.theme.on_accent)
+                .bg(state.theme.accent)
                 .add_modifier(Modifier::BOLD),
         ));
     } else {
         spans.push(Span::styled(
             " OFFLINE ",
             Style::default()
-                .fg(Color::White)
-                .bg(Color::Red)
+                .fg(state.theme.on_accent)
+                .bg(state.theme.danger)
                 .add_modifier(Modifier::BOLD),
         ));
     }
@@ -1508,25 +1607,27 @@ fn render_status_bar(
         spans.push(Span::styled(
             " ZOOM ",
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Green)
+                .fg(state.theme.on_accent)
+                .bg(state.theme.live)
                 .add_modifier(Modifier::BOLD),
         ));
     }
 
-    spans.push(Span::raw(format!(
-        " [{}] {} ",
-        state.current_host_label, snap.session_label
-    )));
+    spans.push(Span::styled(
+        format!(" [{}] {} ", state.current_host_label, snap.session_label),
+        Style::default().fg(state.theme.ink),
+    ));
 
     for (i, tab) in snap.tabs.iter().enumerate() {
         let style = if tab.active {
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::White)
+                .fg(state.theme.on_accent)
+                .bg(state.theme.accent)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::Gray).bg(Color::DarkGray)
+            Style::default()
+                .fg(state.theme.muted)
+                .bg(state.theme.sidebar)
         };
         let suffix = match tab.indicator {
             TabIndicator::None => String::new(),
@@ -1553,11 +1654,11 @@ fn render_status_bar(
         spans.push(pill);
         if !tab.active && tab.indicator != TabIndicator::None {
             let dot_color = match tab.indicator {
-                TabIndicator::Blocked | TabIndicator::Error => Color::Red,
-                TabIndicator::Working | TabIndicator::Indeterminate => Color::Yellow,
-                TabIndicator::Done => Color::Green,
-                TabIndicator::Progress(_) => Color::Cyan,
-                TabIndicator::None => Color::Gray,
+                TabIndicator::Blocked | TabIndicator::Error => state.theme.danger,
+                TabIndicator::Working | TabIndicator::Indeterminate => state.theme.warning,
+                TabIndicator::Done => state.theme.live,
+                TabIndicator::Progress(_) => state.theme.accent,
+                TabIndicator::None => state.theme.muted,
             };
             spans.push(Span::styled("• ", Style::default().fg(dot_color)));
         } else {
@@ -1582,11 +1683,11 @@ fn render_status_bar(
         spans.push(Span::raw(" ".repeat(pad)));
         spans.push(Span::styled(
             right_text,
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(state.theme.muted),
         ));
     }
 
-    let bar = Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Black));
+    let bar = Paragraph::new(Line::from(spans)).style(Style::default().bg(state.theme.ground));
     f.render_widget(bar, area);
 }
 
@@ -1594,6 +1695,7 @@ fn render_session_picker(
     f: &mut ratatui::Frame<'_>,
     snap: &Snapshot,
     picker_state: &mut ListState,
+    theme: &TuiTheme,
     area: Rect,
 ) {
     let width = area.width.min(56).max(24);
@@ -1624,12 +1726,13 @@ fn render_session_picker(
             Block::default()
                 .title(" Sessions (Enter: switch, c: new, Esc: close) ")
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Cyan)),
+                .border_style(Style::default().fg(theme.accent))
+                .style(Style::default().bg(theme.popover).fg(theme.ink)),
         )
         .highlight_style(
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
+                .fg(theme.on_accent)
+                .bg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         );
     f.render_stateful_widget(list, popup, picker_state);
@@ -1764,7 +1867,12 @@ fn render_host_switcher(
     f.render_stateful_widget(list, popup, &mut switcher.list);
 }
 
-fn render_tab_menu(f: &mut ratatui::Frame<'_>, menu: &mut TabMenuState, area: Rect) {
+fn render_tab_menu(
+    f: &mut ratatui::Frame<'_>,
+    menu: &mut TabMenuState,
+    theme: &TuiTheme,
+    area: Rect,
+) {
     if let Some(buf) = &menu.renaming {
         let width = area.width.min(48).max(26);
         let height = 5.min(area.height);
@@ -1777,17 +1885,21 @@ fn render_tab_menu(f: &mut ratatui::Frame<'_>, menu: &mut TabMenuState, area: Re
         menu.popup = popup;
         f.render_widget(Clear, popup);
         let text = vec![
-            Line::from(format!("> {buf}_")),
+            Line::from(Span::styled(
+                format!("> {buf}_"),
+                Style::default().fg(theme.ink),
+            )),
             Line::from(Span::styled(
                 "Enter: save   Esc: cancel",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme.muted),
             )),
         ];
         let dialog = Paragraph::new(text).block(
             Block::default()
                 .title(format!(" Rename \"{}\" ", menu.label))
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Cyan)),
+                .border_style(Style::default().fg(theme.accent))
+                .style(Style::default().bg(theme.popover).fg(theme.ink)),
         );
         f.render_widget(dialog, popup);
         return;
@@ -1816,12 +1928,13 @@ fn render_tab_menu(f: &mut ratatui::Frame<'_>, menu: &mut TabMenuState, area: Re
             Block::default()
                 .title(format!(" {} ", menu.label))
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Cyan)),
+                .border_style(Style::default().fg(theme.accent))
+                .style(Style::default().bg(theme.popover).fg(theme.ink)),
         )
         .highlight_style(
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
+                .fg(theme.on_accent)
+                .bg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         );
     f.render_stateful_widget(list, popup, &mut menu.list);
@@ -2086,6 +2199,36 @@ fn execute_tab_menu_action(
     }
 }
 
+fn step_theme_setting(
+    state: &mut TuiState,
+    host: &HostConnection,
+    row_idx: usize,
+    delta: isize,
+) {
+    match row_idx {
+        11 => {
+            state.settings.chrome_theme = cycle_chrome_theme(&state.settings.chrome_theme, delta);
+            state.theme = TuiTheme::from_chrome(&state.settings.chrome_theme);
+            if state.settings.terminal_theme == TerminalThemeChoice::FollowChrome {
+                let _ = host
+                    .commands
+                    .send(HostCommand::Theme(resolve_set_theme(&state.settings)));
+            }
+            state.save_settings();
+        }
+        12 => {
+            state.settings.terminal_theme =
+                cycle_terminal_theme(&state.settings.terminal_theme, delta);
+            state.settings.terminal_theme_chosen = true;
+            let _ = host
+                .commands
+                .send(HostCommand::Theme(resolve_set_theme(&state.settings)));
+            state.save_settings();
+        }
+        _ => {}
+    }
+}
+
 fn settings_rows(state: &TuiState) -> Vec<(&'static str, String, &'static str)> {
     let cursor_style = match state.settings.terminal.cursor_style {
         RexCursorStyle::Block => "block",
@@ -2160,6 +2303,16 @@ fn settings_rows(state: &TuiState) -> Vec<(&'static str, String, &'static str)> 
             "workspace.json",
         ),
         ("Cursor Style", cursor_style.into(), "workspace.json"),
+        (
+            "Chrome Theme",
+            state.settings.chrome_theme.name().to_string(),
+            "workspace.json",
+        ),
+        (
+            "Terminal Theme",
+            terminal_theme_label(&state.settings.terminal_theme),
+            "workspace.json",
+        ),
     ]
 }
 
@@ -2167,6 +2320,7 @@ fn render_settings_modal(
     f: &mut ratatui::Frame<'_>,
     rows: &[(&'static str, String, &'static str)],
     modal: &mut SettingsModalState,
+    theme: &TuiTheme,
     area: Rect,
 ) {
     if let Some(buf) = &modal.editing_prefix {
@@ -2180,23 +2334,27 @@ fn render_settings_modal(
         );
         f.render_widget(Clear, popup);
         let text = vec![
-            Line::from(format!("> {buf}_")),
+            Line::from(Span::styled(
+                format!("> {buf}_"),
+                Style::default().fg(theme.ink),
+            )),
             Line::from(Span::styled(
                 "e.g. ctrl+b, ctrl+a, alt+a, f2   Enter: save   Esc: cancel",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme.muted),
             )),
         ];
         let dialog = Paragraph::new(text).block(
             Block::default()
                 .title(" Set Prefix Key ")
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Cyan)),
+                .border_style(Style::default().fg(theme.accent))
+                .style(Style::default().bg(theme.popover).fg(theme.ink)),
         );
         f.render_widget(dialog, popup);
         return;
     }
 
-    let width = area.width.min(68).max(36);
+    let width = area.width.min(72).max(36);
     let height = area.height.min((rows.len() as u16 + 4).max(8));
     let popup = Rect::new(
         area.x + (area.width.saturating_sub(width)) / 2,
@@ -2209,31 +2367,37 @@ fn render_settings_modal(
     let items: Vec<ListItem> = rows
         .iter()
         .map(|(name, value, src)| {
-            ListItem::new(format!("  {:<22} {:<14} [{}]", name, value, src))
+            ListItem::new(format!("  {:<22} {:<18} [{}]", name, value, src))
         })
         .collect();
 
     let list = List::new(items)
         .block(
             Block::default()
-                .title(" Settings (Enter/Space: toggle/edit, Esc: close) ")
+                .title(" Settings (Enter/←/→: change, Esc: close) ")
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Cyan)),
+                .border_style(Style::default().fg(theme.accent))
+                .style(Style::default().bg(theme.popover).fg(theme.ink)),
         )
         .highlight_style(
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
+                .fg(theme.on_accent)
+                .bg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         );
     f.render_stateful_widget(list, popup, &mut modal.list);
 }
 
-fn render_help_modal(f: &mut ratatui::Frame<'_>, prefix_label: &str, area: Rect) {
+fn render_help_modal(
+    f: &mut ratatui::Frame<'_>,
+    prefix_label: &str,
+    theme: &TuiTheme,
+    area: Rect,
+) {
     let lines = vec![
         Line::from(Span::styled(
             format!("Prefix key: {prefix_label}  (press twice to send to pane)"),
-            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.warning).add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
         Line::from("  % / \"          Split pane horizontally / vertically"),
@@ -2266,7 +2430,8 @@ fn render_help_modal(f: &mut ratatui::Frame<'_>, prefix_label: &str, area: Rect)
         Block::default()
             .title(" Keybindings Help (Esc / q / ? to close) ")
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Cyan)),
+            .border_style(Style::default().fg(theme.accent))
+            .style(Style::default().bg(theme.popover).fg(theme.ink)),
     );
     f.render_widget(modal, popup);
 }
@@ -2317,10 +2482,11 @@ fn build_sidebar_rows(snap: &Snapshot, state: &TuiState) -> Vec<SidebarRow> {
 }
 
 fn render_sidebar(f: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect) {
+    let theme = state.theme;
     let border_style = if state.sidebar_focused {
-        Style::default().fg(Color::Cyan)
+        Style::default().fg(theme.accent)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(theme.border_subtle)
     };
     let items: Vec<ListItem> = state
         .last_sidebar_rows
@@ -2337,10 +2503,10 @@ fn render_sidebar(f: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect) 
             };
             let style = if row.active {
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(theme.accent)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::Gray)
+                Style::default().fg(theme.ink)
             };
             ListItem::new(format!("{}{}", row.label, suffix)).style(style)
         })
@@ -2353,8 +2519,8 @@ fn render_sidebar(f: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect) 
     };
     let highlight = if state.sidebar_focused {
         Style::default()
-            .fg(Color::Black)
-            .bg(Color::Cyan)
+            .fg(theme.on_accent)
+            .bg(theme.accent)
             .add_modifier(Modifier::BOLD)
     } else {
         Style::default().add_modifier(Modifier::BOLD)
@@ -2364,7 +2530,8 @@ fn render_sidebar(f: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect) 
             Block::default()
                 .title(title)
                 .borders(Borders::ALL)
-                .border_style(border_style),
+                .border_style(border_style)
+                .style(Style::default().bg(theme.sidebar).fg(theme.ink)),
         )
         .highlight_style(highlight);
     f.render_stateful_widget(list, area, &mut state.sidebar_list);
@@ -2397,7 +2564,12 @@ fn activate_sidebar_row(host: &HostConnection, state: &mut TuiState, idx: usize)
     }
 }
 
-fn render_close_confirm(f: &mut ratatui::Frame<'_>, confirm: &CloseConfirm, area: Rect) {
+fn render_close_confirm(
+    f: &mut ratatui::Frame<'_>,
+    confirm: &CloseConfirm,
+    theme: &TuiTheme,
+    area: Rect,
+) {
     let prompt = match confirm {
         CloseConfirm::Pane { block, .. } => format!("Close pane {block}?"),
         CloseConfirm::Tab { label, .. } => format!("Close tab \"{label}\"?"),
@@ -2419,14 +2591,15 @@ fn render_close_confirm(f: &mut ratatui::Frame<'_>, confirm: &CloseConfirm, area
         )),
         Line::from(Span::styled(
             "y / Enter: confirm   n / Esc: cancel",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(theme.muted),
         )),
     ];
     let dialog = Paragraph::new(text).block(
         Block::default()
             .title(" Confirm Close ")
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Red)),
+            .border_style(Style::default().fg(theme.danger))
+            .style(Style::default().bg(theme.popover).fg(theme.ink)),
     );
     f.render_widget(dialog, popup);
 }
@@ -2542,7 +2715,8 @@ fn handle_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key:
             return;
         }
 
-        let row_count = 11usize;
+        let row_count = 13usize;
+        let selected = modal.list.selected().unwrap_or(0);
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 state.settings_modal = None;
@@ -2558,8 +2732,14 @@ fn handle_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key:
                     .map_or(0, |i| (i + 1).min(row_count - 1));
                 modal.list.select(Some(next));
             }
+            KeyCode::Left | KeyCode::Char('h') => {
+                step_theme_setting(state, host, selected, -1);
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                step_theme_setting(state, host, selected, 1);
+            }
             KeyCode::Enter | KeyCode::Char(' ') => {
-                match modal.list.selected().unwrap_or(0) {
+                match selected {
                     0 => {
                         let cur = state
                             .tui_config
@@ -2631,6 +2811,9 @@ fn handle_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key:
                             };
                         state.last_cursor_style = None;
                         state.save_settings();
+                    }
+                    11 | 12 => {
+                        step_theme_setting(state, host, selected, 1);
                     }
                     _ => {}
                 }
