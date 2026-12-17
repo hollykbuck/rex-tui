@@ -3,13 +3,18 @@ use anyhow::Result;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use clap::{Parser, Subcommand};
 use crossterm::{
+    cursor::SetCursorStyle,
     event::{
         self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
-        MouseEventKind,
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+        MouseButton, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags,
+        PushKeyboardEnhancementFlags,
     },
     execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+    terminal::{
+        EnterAlternateScreen, LeaveAlternateScreen, SetTitle, disable_raw_mode, enable_raw_mode,
+        supports_keyboard_enhancement,
+    },
 };
 use ghostty_vt::style::Underline;
 use ratatui::{
@@ -22,14 +27,16 @@ use ratatui::{
 };
 use rex_rune::{
     connection::{
-        Command, HostCommand, HostConnection, HumanClose, NewSession, hosts::SharedHostState,
+        Command, HostCommand, HostConnection, HumanClose, NewSession,
+        activity::{ProgramState, TerminalProgress},
+        hosts::SharedHostState,
     },
     hosts::canonical_endpoint,
     layout::{self, Side},
     platform,
     settings::Settings,
     terminal::{
-        Cell, Frame,
+        Cell, CursorShape, Frame,
         copy_mode::{CopyModeInput, CopyModeOp, CopyMotion, CopyUnit},
     },
     transport,
@@ -131,7 +138,9 @@ struct HostEntry {
     source: &'static str,
 }
 
-struct TerminalGuard;
+struct TerminalGuard {
+    keyboard_enhanced: bool,
+}
 
 impl TerminalGuard {
     fn enter() -> Result<Self> {
@@ -143,15 +152,26 @@ impl TerminalGuard {
             EnableBracketedPaste,
             EnableMouseCapture
         )?;
-        Ok(Self)
+        let keyboard_enhanced = supports_keyboard_enhancement().unwrap_or(false)
+            && execute!(
+                stdout,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::REPORT_EVENT_TYPES)
+            )
+            .is_ok();
+        Ok(Self { keyboard_enhanced })
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let mut stdout = io::stdout();
+        if self.keyboard_enhanced {
+            let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+        }
         let _ = execute!(
             stdout,
+            SetCursorStyle::DefaultUserShape,
+            SetTitle(""),
             DisableMouseCapture,
             DisableBracketedPaste,
             LeaveAlternateScreen
@@ -175,10 +195,22 @@ struct SessionSummary {
     label: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabIndicator {
+    None,
+    Done,
+    Working,
+    Error,
+    Blocked,
+    Progress(u8),
+    Indeterminate,
+}
+
 struct TabSummary {
     id: String,
     label: String,
     active: bool,
+    indicator: TabIndicator,
 }
 
 struct Snapshot {
@@ -249,6 +281,8 @@ struct TuiState {
     copy_notice: Option<String>,
     last_sizes: HashMap<String, (u16, u16)>,
     last_rects: Vec<(String, Rect)>,
+    last_title: String,
+    last_cursor_style: Option<(CursorShape, bool)>,
     should_quit: bool,
 }
 
@@ -275,6 +309,8 @@ impl TuiState {
             copy_notice: None,
             last_sizes: HashMap::new(),
             last_rects: Vec::new(),
+            last_title: String::new(),
+            last_cursor_style: None,
             should_quit: false,
         }
     }
@@ -664,10 +700,22 @@ fn run_loop(
 
         let endpoint_display = state.current_endpoint.clone();
         terminal.draw(|f| render(f, &snap, &endpoint_display, state))?;
+        sync_terminal_chrome(&snap, state);
 
         if event::poll(Duration::from_millis(25))? {
             match event::read()? {
-                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                Event::Key(key) if key.kind == KeyEventKind::Release => {
+                    if !state.prefix_active
+                        && state.session_picker.is_none()
+                        && state.host_switcher.is_none()
+                        && state.confirm_close.is_none()
+                        && state.copy_mode.is_none()
+                        && !state.search.as_ref().is_some_and(|s| s.editing)
+                    {
+                        send_key_to_focused(host, &snap, key);
+                    }
+                }
+                Event::Key(key) => {
                     handle_key(host, &snap, state, key);
                 }
                 Event::Paste(text) => {
@@ -762,7 +810,13 @@ fn capture_snapshot(host: &HostConnection, area: Rect) -> Snapshot {
                         .clone()
                         .unwrap_or_else(|| format!("tab {}", idx + 1));
                     let active = active_window_id.as_deref() == Some(id.as_str());
-                    Some(TabSummary { id, label, active })
+                    let indicator = tab_indicator(w, &model.activity, &model.progress);
+                    Some(TabSummary {
+                        id,
+                        label,
+                        active,
+                        indicator,
+                    })
                 })
                 .collect()
         })
@@ -1199,8 +1253,31 @@ fn render_status_bar(
         } else {
             Style::default().fg(Color::Gray).bg(Color::DarkGray)
         };
-        spans.push(Span::styled(format!(" {}:{} ", i + 1, tab.label), style));
-        spans.push(Span::raw(" "));
+        let suffix = match tab.indicator {
+            TabIndicator::None => String::new(),
+            TabIndicator::Done => " ✓".into(),
+            TabIndicator::Working => " *".into(),
+            TabIndicator::Error => " !".into(),
+            TabIndicator::Blocked => " ?".into(),
+            TabIndicator::Progress(p) => format!(" {p}%"),
+            TabIndicator::Indeterminate => " …".into(),
+        };
+        spans.push(Span::styled(
+            format!(" {}:{}{} ", i + 1, tab.label, suffix),
+            style,
+        ));
+        if !tab.active && tab.indicator != TabIndicator::None {
+            let dot_color = match tab.indicator {
+                TabIndicator::Blocked | TabIndicator::Error => Color::Red,
+                TabIndicator::Working | TabIndicator::Indeterminate => Color::Yellow,
+                TabIndicator::Done => Color::Green,
+                TabIndicator::Progress(_) => Color::Cyan,
+                TabIndicator::None => Color::Gray,
+            };
+            spans.push(Span::styled("• ", Style::default().fg(dot_color)));
+        } else {
+            spans.push(Span::raw(" "));
+        }
     }
 
     let right_text = if state.prefix_active {
@@ -1960,11 +2037,22 @@ fn crossterm_key_payload(key: KeyEvent) -> Option<serde_json::Value> {
         mods |= KeyModifiers::SHIFT;
     }
 
+    let action = match key.kind {
+        KeyEventKind::Press => "press",
+        KeyEventKind::Repeat => "repeat",
+        KeyEventKind::Release => "release",
+    };
+    let text = if key.kind == KeyEventKind::Release {
+        String::new()
+    } else {
+        text
+    };
+
     Some(json!({
         "key": name,
         "mods": mods_string(mods),
         "text": text,
-        "action": "press",
+        "action": action,
         "composing": false,
     }))
 }
@@ -2017,6 +2105,101 @@ fn copy_to_clipboard_osc52(text: &str) {
     let mut stdout = io::stdout();
     let _ = write!(stdout, "\x1b]52;c;{encoded}\x07");
     let _ = stdout.flush();
+}
+
+fn sync_terminal_chrome(snap: &Snapshot, state: &mut TuiState) {
+    let active_tab = snap
+        .tabs
+        .iter()
+        .find(|t| t.active)
+        .map(|t| t.label.as_str());
+    let title = match active_tab {
+        Some(tab) => format!("[{}] {} - {}", state.current_host_label, snap.session_label, tab),
+        None => format!("[{}] {}", state.current_host_label, snap.session_label),
+    };
+    if title != state.last_title {
+        state.last_title = title.clone();
+        let mut stdout = io::stdout();
+        let _ = execute!(stdout, SetTitle(title));
+    }
+
+    let focused_cursor = snap
+        .panes
+        .iter()
+        .find(|p| p.focused)
+        .and_then(|p| p.frame.as_ref())
+        .map(|f| (f.cursor_shape, f.cursor_steady));
+    if focused_cursor != state.last_cursor_style {
+        state.last_cursor_style = focused_cursor;
+        if let Some((shape, steady)) = focused_cursor {
+            let style = match (shape, steady) {
+                (CursorShape::Bar, true) => SetCursorStyle::SteadyBar,
+                (CursorShape::Bar, false) => SetCursorStyle::BlinkingBar,
+                (CursorShape::Underline, true) => SetCursorStyle::SteadyUnderScore,
+                (CursorShape::Underline, false) => SetCursorStyle::BlinkingUnderScore,
+                (CursorShape::Block | CursorShape::Hollow, true) => SetCursorStyle::SteadyBlock,
+                (CursorShape::Block | CursorShape::Hollow, false) => SetCursorStyle::BlinkingBlock,
+            };
+            let mut stdout = io::stdout();
+            let _ = execute!(stdout, style);
+        }
+    }
+}
+
+fn tab_indicator(
+    window: &rexrs::api::session::Window,
+    activity: &HashMap<String, std::collections::BTreeMap<String, rex_rune::connection::activity::StatusRecord>>,
+    progress: &HashMap<String, TerminalProgress>,
+) -> TabIndicator {
+    let (placements, _) = layout::placements(window, None);
+    let mut best_prog: Option<ProgramState> = None;
+    let mut best_progress: Option<TerminalProgress> = None;
+
+    for placement in placements {
+        if let Some(records) = activity.get(&placement.block) {
+            for rec in records.values() {
+                let rank = |s: ProgramState| match s {
+                    ProgramState::Idle => 0,
+                    ProgramState::Done => 1,
+                    ProgramState::Working => 2,
+                    ProgramState::Error => 3,
+                    ProgramState::Blocked => 4,
+                };
+                if best_prog.map_or(true, |cur| rank(rec.state) > rank(cur)) {
+                    best_prog = Some(rec.state);
+                }
+            }
+        }
+        if let Some(&prog) = progress.get(&placement.block)
+            && best_progress.map_or(true, |cur| prog.rank() > cur.rank())
+        {
+            best_progress = Some(prog);
+        }
+    }
+
+    match best_prog {
+        Some(ProgramState::Blocked) => return TabIndicator::Blocked,
+        Some(ProgramState::Error) => return TabIndicator::Error,
+        Some(ProgramState::Working) => {
+            if let Some(TerminalProgress::Set(Some(p))) = best_progress {
+                return TabIndicator::Progress(p);
+            }
+            return TabIndicator::Working;
+        }
+        Some(ProgramState::Done) => return TabIndicator::Done,
+        _ => {}
+    }
+
+    match best_progress {
+        Some(TerminalProgress::Error(_)) => TabIndicator::Error,
+        Some(TerminalProgress::Set(Some(p))) | Some(TerminalProgress::Paused(Some(p))) => {
+            TabIndicator::Progress(p)
+        }
+        Some(TerminalProgress::Indeterminate)
+        | Some(TerminalProgress::Set(None))
+        | Some(TerminalProgress::Paused(None)) => TabIndicator::Indeterminate,
+        None => TabIndicator::None,
+    }
 }
 
 fn scroll_focused(host: &HostConnection, snap: &Snapshot, delta: isize) {
