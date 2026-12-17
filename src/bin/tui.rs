@@ -309,6 +309,25 @@ struct SidebarRow {
     action: SidebarAction,
 }
 
+#[derive(Clone, Debug)]
+struct TabHit {
+    rect: Rect,
+    session: String,
+    window: String,
+    label: String,
+}
+
+struct TabMenuState {
+    session: String,
+    window: String,
+    label: String,
+    anchor_x: u16,
+    anchor_y: u16,
+    popup: Rect,
+    list: ListState,
+    renaming: Option<String>,
+}
+
 struct TuiState {
     prefix: PrefixKey,
     prefix_active: bool,
@@ -319,6 +338,8 @@ struct TuiState {
     sidebar_list: ListState,
     last_sidebar_rect: Option<Rect>,
     last_sidebar_rows: Vec<SidebarRow>,
+    last_tab_hits: Vec<TabHit>,
+    tab_menu: Option<TabMenuState>,
     session_picker: Option<ListState>,
     host_switcher: Option<HostSwitcherState>,
     settings_modal: Option<SettingsModalState>,
@@ -359,6 +380,8 @@ impl TuiState {
             sidebar_list: ListState::default(),
             last_sidebar_rect: None,
             last_sidebar_rows: Vec::new(),
+            last_tab_hits: Vec::new(),
+            tab_menu: None,
             session_picker: None,
             host_switcher: None,
             settings_modal: None,
@@ -384,6 +407,7 @@ impl TuiState {
         self.session_picker.is_some()
             || self.host_switcher.is_some()
             || self.settings_modal.is_some()
+            || self.tab_menu.is_some()
             || self.help_open
             || self.confirm_close.is_some()
     }
@@ -1178,6 +1202,8 @@ fn render(
 
     if let Some(status_rect) = status_area {
         render_status_bar(f, snap, endpoint, state, status_rect);
+    } else {
+        state.last_tab_hits.clear();
     }
 
     if let Some(picker_state) = &mut state.session_picker {
@@ -1193,6 +1219,10 @@ fn render(
         if let Some(modal) = &mut state.settings_modal {
             render_settings_modal(f, &rows, modal, full_area);
         }
+    }
+
+    if let Some(menu) = &mut state.tab_menu {
+        render_tab_menu(f, menu, full_area);
     }
 
     if state.help_open {
@@ -1320,9 +1350,10 @@ fn render_status_bar(
     f: &mut ratatui::Frame<'_>,
     snap: &Snapshot,
     endpoint: &str,
-    state: &TuiState,
+    state: &mut TuiState,
     area: Rect,
 ) {
+    state.last_tab_hits.clear();
     if let Some(search) = &state.search {
         let stats = snap
             .panes
@@ -1443,10 +1474,20 @@ fn render_status_bar(
             TabIndicator::Progress(p) => format!(" {p}%"),
             TabIndicator::Indeterminate => " …".into(),
         };
-        spans.push(Span::styled(
-            format!(" {}:{}{} ", i + 1, tab.label, suffix),
-            style,
-        ));
+        let pill = Span::styled(format!(" {}:{}{} ", i + 1, tab.label, suffix), style);
+        let pill_x = area.x + spans.iter().map(|s| s.width()).sum::<usize>() as u16;
+        let pill_w = pill.width() as u16;
+        if let Some(sid) = &snap.session_id
+            && pill_x < area.right()
+        {
+            state.last_tab_hits.push(TabHit {
+                rect: Rect::new(pill_x, area.y, pill_w.min(area.right() - pill_x), 1),
+                session: sid.clone(),
+                window: tab.id.clone(),
+                label: tab.label.clone(),
+            });
+        }
+        spans.push(pill);
         if !tab.active && tab.indicator != TabIndicator::None {
             let dot_color = match tab.indicator {
                 TabIndicator::Blocked | TabIndicator::Error => Color::Red,
@@ -1602,6 +1643,104 @@ fn render_host_switcher(
                 .add_modifier(Modifier::BOLD),
         );
     f.render_stateful_widget(list, popup, &mut switcher.list);
+}
+
+fn render_tab_menu(f: &mut ratatui::Frame<'_>, menu: &mut TabMenuState, area: Rect) {
+    if let Some(buf) = &menu.renaming {
+        let width = area.width.min(48).max(26);
+        let height = 5.min(area.height);
+        let popup = Rect::new(
+            area.x + (area.width.saturating_sub(width)) / 2,
+            area.y + (area.height.saturating_sub(height)) / 2,
+            width,
+            height,
+        );
+        menu.popup = popup;
+        f.render_widget(Clear, popup);
+        let text = vec![
+            Line::from(format!("> {buf}_")),
+            Line::from(Span::styled(
+                "Enter: save   Esc: cancel",
+                Style::default().fg(Color::DarkGray),
+            )),
+        ];
+        let dialog = Paragraph::new(text).block(
+            Block::default()
+                .title(format!(" Rename \"{}\" ", menu.label))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan)),
+        );
+        f.render_widget(dialog, popup);
+        return;
+    }
+
+    let items = vec![
+        ListItem::new("  Switch to Tab"),
+        ListItem::new("  Rename Tab"),
+        ListItem::new("  New Tab"),
+        ListItem::new("  Close Tab"),
+    ];
+    let width = 24u16.min(area.width);
+    let height = (items.len() as u16 + 2).min(area.height);
+    let x = menu.anchor_x.min(area.right().saturating_sub(width));
+    let y = menu
+        .anchor_y
+        .saturating_sub(height)
+        .max(area.y)
+        .min(area.bottom().saturating_sub(height));
+    let popup = Rect::new(x, y, width, height);
+    menu.popup = popup;
+    f.render_widget(Clear, popup);
+
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .title(format!(" {} ", menu.label))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan)),
+        )
+        .highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        );
+    f.render_stateful_widget(list, popup, &mut menu.list);
+}
+
+fn execute_tab_menu_action(
+    host: &HostConnection,
+    snap: &Snapshot,
+    state: &mut TuiState,
+    menu: TabMenuState,
+    idx: usize,
+) {
+    match idx {
+        0 => {
+            let _ = host.commands.send(HostCommand::Request {
+                method: "session.focus_window".into(),
+                payload: json!({"session_id": menu.session, "window_id": menu.window}),
+            });
+        }
+        1 => {
+            let label = menu.label.clone();
+            state.tab_menu = Some(TabMenuState {
+                renaming: Some(label),
+                ..menu
+            });
+        }
+        2 => {
+            new_tab(host, snap);
+        }
+        3 => {
+            state.confirm_close = Some(CloseConfirm::Tab {
+                session: menu.session,
+                window: menu.window,
+                label: menu.label,
+            });
+        }
+        _ => {}
+    }
 }
 
 fn settings_rows(state: &TuiState) -> Vec<(&'static str, String, &'static str)> {
@@ -1957,6 +2096,61 @@ fn handle_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key:
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => {}
             _ => {
                 state.confirm_close = Some(confirm);
+            }
+        }
+        return;
+    }
+
+    if let Some(mut menu) = state.tab_menu.take() {
+        if let Some(buf) = &mut menu.renaming {
+            match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    let trimmed = buf.trim().to_string();
+                    if !trimmed.is_empty() {
+                        let _ = host.commands.send(HostCommand::Request {
+                            method: "session.set_window_label".into(),
+                            payload: json!({
+                                "session_id": menu.session,
+                                "window_id": menu.window,
+                                "label": trimmed,
+                            }),
+                        });
+                    }
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                    state.tab_menu = Some(menu);
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    buf.push(c);
+                    state.tab_menu = Some(menu);
+                }
+                _ => {
+                    state.tab_menu = Some(menu);
+                }
+            }
+            return;
+        }
+
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {}
+            KeyCode::Up | KeyCode::Char('k') => {
+                let next = menu.list.selected().map_or(0, |i| i.saturating_sub(1));
+                menu.list.select(Some(next));
+                state.tab_menu = Some(menu);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let next = menu.list.selected().map_or(0, |i| (i + 1).min(3));
+                menu.list.select(Some(next));
+                state.tab_menu = Some(menu);
+            }
+            KeyCode::Enter => {
+                let idx = menu.list.selected().unwrap_or(0);
+                execute_tab_menu_action(host, snap, state, menu, idx);
+            }
+            _ => {
+                state.tab_menu = Some(menu);
             }
         }
         return;
@@ -2645,24 +2839,107 @@ fn cycle_pane(host: &HostConnection, snap: &Snapshot) {
     }
 }
 
+fn open_tab_menu(state: &mut TuiState, session: String, window: String, label: String, x: u16, y: u16) {
+    let mut list = ListState::default();
+    list.select(Some(0));
+    state.tab_menu = Some(TabMenuState {
+        session,
+        window,
+        label,
+        anchor_x: x,
+        anchor_y: y,
+        popup: Rect::default(),
+        list,
+        renaming: None,
+    });
+}
+
 fn handle_mouse(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, mouse: MouseEvent) {
+    if let Some(menu) = state.tab_menu.take() {
+        if menu.renaming.is_some() {
+            state.tab_menu = Some(menu);
+            return;
+        }
+        let p = menu.popup;
+        let inside = mouse.column >= p.x
+            && mouse.column < p.right()
+            && mouse.row >= p.y
+            && mouse.row < p.bottom();
+        if inside && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+            if mouse.row > p.y && mouse.row + 1 < p.bottom() {
+                let idx = (mouse.row - p.y - 1) as usize;
+                execute_tab_menu_action(host, snap, state, menu, idx);
+            } else {
+                state.tab_menu = Some(menu);
+            }
+        } else if !matches!(mouse.kind, MouseEventKind::Down(_)) {
+            state.tab_menu = Some(menu);
+        }
+        return;
+    }
+
     if state.has_overlay() {
         return;
     }
+
+    if let Some(hit) = state.last_tab_hits.iter().find(|h| {
+        mouse.column >= h.rect.x
+            && mouse.column < h.rect.right()
+            && mouse.row >= h.rect.y
+            && mouse.row < h.rect.bottom()
+    }).cloned() {
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let _ = host.commands.send(HostCommand::Request {
+                    method: "session.focus_window".into(),
+                    payload: json!({"session_id": hit.session, "window_id": hit.window}),
+                });
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                open_tab_menu(
+                    state,
+                    hit.session,
+                    hit.window,
+                    hit.label,
+                    mouse.column,
+                    mouse.row,
+                );
+            }
+            _ => {}
+        }
+        return;
+    }
+
     if let Some(sb) = state.last_sidebar_rect
         && mouse.column >= sb.x
         && mouse.column < sb.right()
         && mouse.row >= sb.y
         && mouse.row < sb.bottom()
     {
-        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+        if matches!(
+            mouse.kind,
+            MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
+        ) {
             state.sidebar_focused = true;
             if mouse.row > sb.y && mouse.row + 1 < sb.bottom() {
                 let rel_row = (mouse.row - sb.y - 1) as usize;
                 let idx = state.sidebar_list.offset() + rel_row;
                 if idx < state.last_sidebar_rows.len() {
                     state.sidebar_list.select(Some(idx));
-                    activate_sidebar_row(host, state, idx);
+                    if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right)) {
+                        if let Some(row) = state.last_sidebar_rows.get(idx).cloned()
+                            && let SidebarAction::SelectTab { session, window } = row.action
+                        {
+                            let label = row
+                                .label
+                                .trim()
+                                .split_once(':')
+                                .map_or_else(|| row.label.trim().to_string(), |(_, r)| r.to_string());
+                            open_tab_menu(state, session, window, label, mouse.column, mouse.row);
+                        }
+                    } else {
+                        activate_sidebar_row(host, state, idx);
+                    }
                 }
             }
         }
