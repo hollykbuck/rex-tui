@@ -34,7 +34,7 @@ use rex_rune::{
     hosts::canonical_endpoint,
     layout::{self, Side},
     platform,
-    settings::Settings,
+    settings::{Host, Settings, terminal::CursorStyle as RexCursorStyle, validate_host},
     terminal::{
         Cell, CursorShape, Frame,
         copy_mode::{CopyModeInput, CopyModeOp, CopyMotion, CopyUnit},
@@ -88,11 +88,26 @@ enum CliCommand {
     Ls,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 struct TuiConfig {
     prefix: Option<String>,
+    mouse_capture: bool,
+    scroll_step: usize,
+    show_status_bar: bool,
     hosts: Vec<TuiHostConfig>,
+}
+
+impl Default for TuiConfig {
+    fn default() -> Self {
+        Self {
+            prefix: None,
+            mouse_capture: true,
+            scroll_step: 12,
+            show_status_bar: true,
+            hosts: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -111,6 +126,15 @@ impl TuiConfig {
             return Self::default();
         };
         serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    fn save(&self) -> Result<()> {
+        let path = Self::path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, serde_json::to_vec_pretty(self)?)?;
+        Ok(())
     }
 }
 
@@ -143,15 +167,13 @@ struct TerminalGuard {
 }
 
 impl TerminalGuard {
-    fn enter() -> Result<Self> {
+    fn enter(mouse_capture: bool) -> Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        execute!(
-            stdout,
-            EnterAlternateScreen,
-            EnableBracketedPaste,
-            EnableMouseCapture
-        )?;
+        execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
+        if mouse_capture {
+            execute!(stdout, EnableMouseCapture)?;
+        }
         let keyboard_enhanced = supports_keyboard_enhancement().unwrap_or(false)
             && execute!(
                 stdout,
@@ -265,11 +287,21 @@ struct HostSwitcherState {
     custom_input: Option<String>,
 }
 
+struct SettingsModalState {
+    list: ListState,
+    editing_prefix: Option<String>,
+}
+
 struct TuiState {
     prefix: PrefixKey,
     prefix_active: bool,
+    tui_config: TuiConfig,
+    settings: Settings,
+    settings_path: PathBuf,
     session_picker: Option<ListState>,
     host_switcher: Option<HostSwitcherState>,
+    settings_modal: Option<SettingsModalState>,
+    help_open: bool,
     base_hosts: Vec<HostEntry>,
     current_endpoint: String,
     current_host_label: String,
@@ -289,6 +321,9 @@ struct TuiState {
 impl TuiState {
     fn new(
         prefix: PrefixKey,
+        tui_config: TuiConfig,
+        settings: Settings,
+        settings_path: PathBuf,
         base_hosts: Vec<HostEntry>,
         current_endpoint: String,
         current_host_label: String,
@@ -296,8 +331,13 @@ impl TuiState {
         Self {
             prefix,
             prefix_active: false,
+            tui_config,
+            settings,
+            settings_path,
             session_picker: None,
             host_switcher: None,
+            settings_modal: None,
+            help_open: false,
             base_hosts,
             current_endpoint,
             current_host_label,
@@ -312,6 +352,26 @@ impl TuiState {
             last_title: String::new(),
             last_cursor_style: None,
             should_quit: false,
+        }
+    }
+
+    fn has_overlay(&self) -> bool {
+        self.session_picker.is_some()
+            || self.host_switcher.is_some()
+            || self.settings_modal.is_some()
+            || self.help_open
+            || self.confirm_close.is_some()
+    }
+
+    fn save_settings(&mut self) {
+        if let Err(err) = self.settings.save_merged(&self.settings_path) {
+            self.copy_notice = Some(format!("Save workspace.json failed: {err}"));
+        }
+    }
+
+    fn save_tui_config(&mut self) {
+        if let Err(err) = self.tui_config.save() {
+            self.copy_notice = Some(format!("Save tui.json failed: {err}"));
         }
     }
 
@@ -598,9 +658,10 @@ fn run_list_mode(endpoint: &str, host_label: &str, json_output: bool) -> Result<
 fn main() -> Result<()> {
     let args = Args::parse();
     let tui_config = TuiConfig::load();
-    let settings = Settings::load_default().ok().map(|(s, _)| s);
+    let (settings, settings_path) =
+        Settings::load_default().unwrap_or_else(|_| (Settings::default(), Settings::path()));
     let base_hosts = build_base_hosts(
-        settings.as_ref(),
+        Some(&settings),
         &tui_config,
         args.endpoint.as_deref(),
     );
@@ -613,7 +674,7 @@ fn main() -> Result<()> {
     let prefix_spec = args
         .prefix
         .or_else(|| std::env::var("REX_TUI_PREFIX").ok().filter(|v| !v.trim().is_empty()))
-        .or(tui_config.prefix)
+        .or_else(|| tui_config.prefix.clone())
         .unwrap_or_else(|| "ctrl+b".into());
     let prefix = parse_prefix_spec(&prefix_spec)?;
 
@@ -622,22 +683,40 @@ fn main() -> Result<()> {
         ..Default::default()
     });
 
-    let _guard = TerminalGuard::enter()?;
+    let _guard = TerminalGuard::enter(tui_config.mouse_capture)?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
+    let initial_session = args.session.or_else(|| {
+        if create.is_some() {
+            None
+        } else {
+            settings.sessions.get(&canonical_endpoint(&endpoint)).cloned()
+        }
+    });
+
     let mut host = HostConnection::spawn(
         endpoint.clone(),
-        args.session,
+        initial_session,
         create,
         args.block,
         true,
         None,
     );
-    let _ = host.commands.send(HostCommand::WatchSharedHosts);
+    if settings.sync_shared_hosts {
+        let _ = host.commands.send(HostCommand::WatchSharedHosts);
+    }
 
-    let mut state = TuiState::new(prefix, base_hosts, endpoint, host_label);
+    let mut state = TuiState::new(
+        prefix,
+        tui_config,
+        settings,
+        settings_path,
+        base_hosts,
+        endpoint,
+        host_label,
+    );
     let res = run_loop(&mut terminal, &mut host, &mut state);
     drop(host);
     res
@@ -650,15 +729,24 @@ fn run_loop(
 ) -> Result<()> {
     while !state.should_quit {
         if let Some(target) = state.pending_switch.take() {
+            let saved_session = state
+                .settings
+                .sessions
+                .get(&canonical_endpoint(&target.endpoint))
+                .cloned();
             *host = HostConnection::spawn(
                 target.endpoint.clone(),
-                None,
+                saved_session,
                 None,
                 None,
                 true,
                 None,
             );
-            let _ = host.commands.send(HostCommand::WatchSharedHosts);
+            if state.settings.sync_shared_hosts {
+                let _ = host.commands.send(HostCommand::WatchSharedHosts);
+            }
+            state.settings.last_host = Some(target.endpoint.clone());
+            state.save_settings();
             state.current_endpoint = target.endpoint;
             state.current_host_label = target.label.clone();
             state.last_sizes.clear();
@@ -668,6 +756,8 @@ fn run_loop(
             state.confirm_close = None;
             state.session_picker = None;
             state.host_switcher = None;
+            state.settings_modal = None;
+            state.help_open = false;
             state.copy_notice = Some(format!("Switched to {}", target.label));
         }
 
@@ -675,7 +765,12 @@ fn run_loop(
 
         let term_size = terminal.size()?;
         let area = Rect::new(0, 0, term_size.width, term_size.height);
-        let snap = capture_snapshot(host, area);
+        let show_bar = state.tui_config.show_status_bar
+            || state.prefix_active
+            || state.copy_mode.is_some()
+            || state.search.is_some()
+            || state.copy_notice.is_some();
+        let snap = capture_snapshot(host, area, show_bar);
 
         for yanked in &snap.yanked_texts {
             copy_to_clipboard_osc52(yanked);
@@ -706,9 +801,7 @@ fn run_loop(
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Release => {
                     if !state.prefix_active
-                        && state.session_picker.is_none()
-                        && state.host_switcher.is_none()
-                        && state.confirm_close.is_none()
+                        && !state.has_overlay()
                         && state.copy_mode.is_none()
                         && !state.search.as_ref().is_some_and(|s| s.editing)
                     {
@@ -719,9 +812,7 @@ fn run_loop(
                     handle_key(host, &snap, state, key);
                 }
                 Event::Paste(text) => {
-                    if state.session_picker.is_none()
-                        && state.host_switcher.is_none()
-                        && state.confirm_close.is_none()
+                    if !state.has_overlay()
                         && let Some(block) = &snap.focused_block
                         && let Some(session) = &snap.session_id
                     {
@@ -743,8 +834,8 @@ fn run_loop(
     Ok(())
 }
 
-fn capture_snapshot(host: &HostConnection, area: Rect) -> Snapshot {
-    let body = if area.height > 1 {
+fn capture_snapshot(host: &HostConnection, area: Rect, show_bar: bool) -> Snapshot {
+    let body = if show_bar && area.height > 1 {
         Rect::new(area.x, area.y, area.width, area.height - 1)
     } else {
         area
@@ -959,13 +1050,20 @@ fn render(
     state: &mut TuiState,
 ) {
     let area = f.area();
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(1)])
-        .split(area);
-
-    let main_area = chunks[0];
-    let status_area = chunks[1];
+    let show_bar = state.tui_config.show_status_bar
+        || state.prefix_active
+        || state.copy_mode.is_some()
+        || state.search.is_some()
+        || state.copy_notice.is_some();
+    let (main_area, status_area) = if show_bar && area.height > 1 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(1), Constraint::Length(1)])
+            .split(area);
+        (chunks[0], Some(chunks[1]))
+    } else {
+        (area, None)
+    };
 
     if snap.panes.is_empty() {
         let msg = if snap.connected {
@@ -995,10 +1093,7 @@ fn render(
             };
 
             if let Some(frame) = &pane.frame {
-                let show_cursor = pane.focused
-                    && state.session_picker.is_none()
-                    && state.host_switcher.is_none()
-                    && state.confirm_close.is_none();
+                let show_cursor = pane.focused && !state.has_overlay();
                 render_vt_frame(f, frame, content, show_cursor);
             } else {
                 let loading = Paragraph::new("Attaching terminal stream...")
@@ -1008,7 +1103,9 @@ fn render(
         }
     }
 
-    render_status_bar(f, snap, endpoint, state, status_area);
+    if let Some(status_rect) = status_area {
+        render_status_bar(f, snap, endpoint, state, status_rect);
+    }
 
     if let Some(picker_state) = &mut state.session_picker {
         render_session_picker(f, snap, picker_state, main_area);
@@ -1016,6 +1113,17 @@ fn render(
 
     if let Some(switcher) = &mut state.host_switcher {
         render_host_switcher(f, switcher, &state.current_endpoint, main_area);
+    }
+
+    if state.settings_modal.is_some() {
+        let rows = settings_rows(state);
+        if let Some(modal) = &mut state.settings_modal {
+            render_settings_modal(f, &rows, modal, main_area);
+        }
+    }
+
+    if state.help_open {
+        render_help_modal(f, &state.prefix.label, main_area);
     }
 
     if let Some(confirm) = &state.confirm_close {
@@ -1281,7 +1389,7 @@ fn render_status_bar(
     }
 
     let right_text = if state.prefix_active {
-        "%:split  \":vsplit  [:copy  /:search  H:hosts  t:tab  x:close  z:zoom  q:quit"
+        "%:split  \":vsplit  [:copy  /:search  H:hosts  ,:settings  ?:help  q:quit"
     } else if state.copy_mode.is_some() {
         "hjkl/wb0$:move  v/V/C-v:sel  y:yank  /:search  n/N:match  q/Esc:exit"
     } else if let Some(notice) = state.copy_notice.as_deref().or(snap.notice.as_deref()) {
@@ -1410,7 +1518,7 @@ fn render_host_switcher(
     let list = List::new(items)
         .block(
             Block::default()
-                .title(" Hosts (Enter: switch, a: add endpoint, Esc: close) ")
+                .title(" Hosts (Enter: switch, a: add, d: delete, Esc: close) ")
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Cyan)),
         )
@@ -1421,6 +1529,179 @@ fn render_host_switcher(
                 .add_modifier(Modifier::BOLD),
         );
     f.render_stateful_widget(list, popup, &mut switcher.list);
+}
+
+fn settings_rows(state: &TuiState) -> Vec<(&'static str, String, &'static str)> {
+    let cursor_style = match state.settings.terminal.cursor_style {
+        RexCursorStyle::Block => "block",
+        RexCursorStyle::Bar => "bar",
+        RexCursorStyle::Underline => "underline",
+    };
+    vec![
+        ("Prefix Key", state.prefix.label.clone(), "tui.json"),
+        (
+            "Mouse Capture",
+            if state.tui_config.mouse_capture { "on" } else { "off" }.into(),
+            "tui.json",
+        ),
+        (
+            "Scroll Step",
+            format!("{} lines", state.tui_config.scroll_step),
+            "tui.json",
+        ),
+        (
+            "Status Bar",
+            if state.tui_config.show_status_bar {
+                "visible"
+            } else {
+                "auto-hide"
+            }
+            .into(),
+            "tui.json",
+        ),
+        (
+            "Sync Shared Hosts",
+            if state.settings.sync_shared_hosts { "on" } else { "off" }.into(),
+            "workspace.json",
+        ),
+        (
+            "Local Rex Config",
+            if state.settings.local_rex_config { "on" } else { "off" }.into(),
+            "workspace.json",
+        ),
+        (
+            "Generated Titles",
+            if state.settings.generated_titles { "on" } else { "off" }.into(),
+            "workspace.json",
+        ),
+        (
+            "Agent Session Naming",
+            if state.settings.agent_session_naming {
+                "on"
+            } else {
+                "off"
+            }
+            .into(),
+            "workspace.json",
+        ),
+        (
+            "Force Cursor Style",
+            if state.settings.terminal.cursor_force {
+                "on"
+            } else {
+                "off"
+            }
+            .into(),
+            "workspace.json",
+        ),
+        ("Cursor Style", cursor_style.into(), "workspace.json"),
+    ]
+}
+
+fn render_settings_modal(
+    f: &mut ratatui::Frame<'_>,
+    rows: &[(&'static str, String, &'static str)],
+    modal: &mut SettingsModalState,
+    area: Rect,
+) {
+    if let Some(buf) = &modal.editing_prefix {
+        let width = area.width.min(54).max(28);
+        let height = 5.min(area.height);
+        let popup = Rect::new(
+            area.x + (area.width.saturating_sub(width)) / 2,
+            area.y + (area.height.saturating_sub(height)) / 2,
+            width,
+            height,
+        );
+        f.render_widget(Clear, popup);
+        let text = vec![
+            Line::from(format!("> {buf}_")),
+            Line::from(Span::styled(
+                "e.g. ctrl+b, ctrl+a, alt+a, f2   Enter: save   Esc: cancel",
+                Style::default().fg(Color::DarkGray),
+            )),
+        ];
+        let dialog = Paragraph::new(text).block(
+            Block::default()
+                .title(" Set Prefix Key ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan)),
+        );
+        f.render_widget(dialog, popup);
+        return;
+    }
+
+    let width = area.width.min(68).max(36);
+    let height = area.height.min((rows.len() as u16 + 4).max(8));
+    let popup = Rect::new(
+        area.x + (area.width.saturating_sub(width)) / 2,
+        area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    );
+    f.render_widget(Clear, popup);
+
+    let items: Vec<ListItem> = rows
+        .iter()
+        .map(|(name, value, src)| {
+            ListItem::new(format!("  {:<22} {:<14} [{}]", name, value, src))
+        })
+        .collect();
+
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .title(" Settings (Enter/Space: toggle/edit, Esc: close) ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan)),
+        )
+        .highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        );
+    f.render_stateful_widget(list, popup, &mut modal.list);
+}
+
+fn render_help_modal(f: &mut ratatui::Frame<'_>, prefix_label: &str, area: Rect) {
+    let lines = vec![
+        Line::from(Span::styled(
+            format!("Prefix key: {prefix_label}  (press twice to send to pane)"),
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from("  % / \"          Split pane horizontally / vertically"),
+        Line::from("  h j k l / ←↓↑→ Focus neighbour pane"),
+        Line::from("  o              Cycle panes"),
+        Line::from("  z              Toggle pane zoom"),
+        Line::from("  x / &          Close pane / tab (with confirmation)"),
+        Line::from("  t              New tab"),
+        Line::from("  n / p / 1..9   Next / prev / jump to tab"),
+        Line::from("  [              Enter Vim Copy Mode (v/V/C-v, y, /, n/N)"),
+        Line::from("  /              Search scrollback"),
+        Line::from("  PgUp / PgDn    Scroll up / down"),
+        Line::from("  s / c          Session picker / new session"),
+        Line::from("  H              Host switcher (saved + shared + custom)"),
+        Line::from("  ,              Settings (tui.json + workspace.json)"),
+        Line::from("  ? / q          This help / detach & quit"),
+    ];
+    let width = area.width.min(68).max(36);
+    let height = area.height.min((lines.len() as u16 + 2).max(10));
+    let popup = Rect::new(
+        area.x + (area.width.saturating_sub(width)) / 2,
+        area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    );
+    f.render_widget(Clear, popup);
+    let modal = Paragraph::new(lines).block(
+        Block::default()
+            .title(" Keybindings Help (Esc / q / ? to close) ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Cyan)),
+    );
+    f.render_widget(modal, popup);
 }
 
 fn render_close_confirm(f: &mut ratatui::Frame<'_>, confirm: &CloseConfirm, area: Rect) {
@@ -1471,6 +1752,139 @@ fn handle_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key:
         return;
     }
 
+    if state.help_open {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::Enter => {
+                state.help_open = false;
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    if let Some(modal) = &mut state.settings_modal {
+        if let Some(buf) = &mut modal.editing_prefix {
+            match key.code {
+                KeyCode::Esc => {
+                    modal.editing_prefix = None;
+                }
+                KeyCode::Enter => {
+                    let spec = buf.trim().to_string();
+                    match parse_prefix_spec(&spec) {
+                        Ok(parsed) => {
+                            state.prefix = parsed;
+                            state.tui_config.prefix = Some(spec);
+                            let _ = state.tui_config.save();
+                            state.copy_notice = Some(format!("Prefix set to {}", state.prefix.label));
+                            modal.editing_prefix = None;
+                        }
+                        Err(err) => {
+                            state.copy_notice = Some(format!("Invalid prefix: {err}"));
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    buf.push(c);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        let row_count = 10usize;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                state.settings_modal = None;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                let next = modal.list.selected().map_or(0, |i| i.saturating_sub(1));
+                modal.list.select(Some(next));
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let next = modal
+                    .list
+                    .selected()
+                    .map_or(0, |i| (i + 1).min(row_count - 1));
+                modal.list.select(Some(next));
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                match modal.list.selected().unwrap_or(0) {
+                    0 => {
+                        let cur = state
+                            .tui_config
+                            .prefix
+                            .clone()
+                            .unwrap_or_else(|| "ctrl+b".into());
+                        modal.editing_prefix = Some(cur);
+                    }
+                    1 => {
+                        state.tui_config.mouse_capture = !state.tui_config.mouse_capture;
+                        let mut stdout = io::stdout();
+                        if state.tui_config.mouse_capture {
+                            let _ = execute!(stdout, EnableMouseCapture);
+                        } else {
+                            let _ = execute!(stdout, DisableMouseCapture);
+                        }
+                        state.save_tui_config();
+                    }
+                    2 => {
+                        state.tui_config.scroll_step = match state.tui_config.scroll_step {
+                            6 => 12,
+                            12 => 24,
+                            24 => 48,
+                            _ => 6,
+                        };
+                        state.save_tui_config();
+                    }
+                    3 => {
+                        state.tui_config.show_status_bar = !state.tui_config.show_status_bar;
+                        state.save_tui_config();
+                    }
+                    4 => {
+                        state.settings.sync_shared_hosts = !state.settings.sync_shared_hosts;
+                        if state.settings.sync_shared_hosts {
+                            let _ = host.commands.send(HostCommand::WatchSharedHosts);
+                        }
+                        state.save_settings();
+                    }
+                    5 => {
+                        state.settings.local_rex_config = !state.settings.local_rex_config;
+                        state.save_settings();
+                    }
+                    6 => {
+                        state.settings.generated_titles = !state.settings.generated_titles;
+                        state.save_settings();
+                    }
+                    7 => {
+                        state.settings.agent_session_naming = !state.settings.agent_session_naming;
+                        state.save_settings();
+                    }
+                    8 => {
+                        state.settings.terminal.cursor_force = !state.settings.terminal.cursor_force;
+                        state.last_cursor_style = None;
+                        state.save_settings();
+                    }
+                    9 => {
+                        state.settings.terminal.cursor_style =
+                            match state.settings.terminal.cursor_style {
+                                RexCursorStyle::Block => RexCursorStyle::Bar,
+                                RexCursorStyle::Bar => RexCursorStyle::Underline,
+                                RexCursorStyle::Underline => RexCursorStyle::Block,
+                            };
+                        state.last_cursor_style = None;
+                        state.save_settings();
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
     if let Some(switcher) = &mut state.host_switcher {
         if let Some(input) = &mut switcher.custom_input {
             match key.code {
@@ -1480,10 +1894,42 @@ fn handle_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key:
                 KeyCode::Enter => {
                     let ep = input.trim().to_string();
                     if !ep.is_empty() {
+                        let label = host_label_from_endpoint(&ep);
+                        let mut saved_to_workspace = false;
+                        if validate_host(&label, &ep).is_ok()
+                            && !state
+                                .settings
+                                .hosts
+                                .iter()
+                                .any(|h| canonical_endpoint(&h.endpoint) == canonical_endpoint(&ep))
+                        {
+                            state.settings.hosts.push(Host {
+                                label: label.clone(),
+                                endpoint: ep.clone(),
+                                remote_control: false,
+                                prompts: true,
+                                collapsed: false,
+                                shell: None,
+                                shared: None,
+                            });
+                            state.save_settings();
+                            saved_to_workspace = true;
+                        } else if !state
+                            .tui_config
+                            .hosts
+                            .iter()
+                            .any(|h| canonical_endpoint(&h.endpoint) == canonical_endpoint(&ep))
+                        {
+                            state.tui_config.hosts.push(TuiHostConfig {
+                                label: label.clone(),
+                                endpoint: ep.clone(),
+                            });
+                            state.save_tui_config();
+                        }
                         let entry = HostEntry {
-                            label: host_label_from_endpoint(&ep),
+                            label,
                             endpoint: ep,
-                            source: "custom",
+                            source: if saved_to_workspace { "saved" } else { "tui" },
                         };
                         if !state
                             .base_hosts
@@ -1540,6 +1986,34 @@ fn handle_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key:
             KeyCode::Char('a') | KeyCode::Char('c') => {
                 switcher.custom_input = Some(String::new());
             }
+            KeyCode::Char('d') => {
+                if let Some(idx) = switcher.list.selected()
+                    && let Some(entry) = switcher.hosts.get(idx).cloned()
+                    && (entry.source == "saved" || entry.source == "tui")
+                {
+                    let target_canon = canonical_endpoint(&entry.endpoint);
+                    state
+                        .settings
+                        .hosts
+                        .retain(|h| canonical_endpoint(&h.endpoint) != target_canon);
+                    let _ = state.settings.save_merged(&state.settings_path);
+                    state
+                        .tui_config
+                        .hosts
+                        .retain(|h| canonical_endpoint(&h.endpoint) != target_canon);
+                    let _ = state.tui_config.save();
+                    state
+                        .base_hosts
+                        .retain(|h| canonical_endpoint(&h.endpoint) != target_canon);
+                    switcher.hosts.remove(idx);
+                    if switcher.hosts.is_empty() {
+                        switcher.list.select(None);
+                    } else {
+                        switcher.list.select(Some(idx.min(switcher.hosts.len() - 1)));
+                    }
+                    state.copy_notice = Some(format!("Removed host {}", entry.label));
+                }
+            }
             _ => {}
         }
         return;
@@ -1569,6 +2043,11 @@ fn handle_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key:
                     && let Some(session) = snap.sessions.get(idx)
                 {
                     let _ = host.commands.send(HostCommand::Select(session.id.clone()));
+                    state
+                        .settings
+                        .sessions
+                        .insert(canonical_endpoint(&state.current_endpoint), session.id.clone());
+                    state.save_settings();
                 }
                 state.session_picker = None;
             }
@@ -1641,8 +2120,19 @@ fn handle_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key:
             }
             KeyCode::Char('[') => enter_copy_mode(host, snap, state),
             KeyCode::Char('/') => enter_search(host, snap, state, true),
-            KeyCode::PageUp => scroll_focused(host, snap, -12),
-            KeyCode::PageDown => scroll_focused(host, snap, 12),
+            KeyCode::PageUp => scroll_focused(host, snap, -(state.tui_config.scroll_step as isize)),
+            KeyCode::PageDown => scroll_focused(host, snap, state.tui_config.scroll_step as isize),
+            KeyCode::Char(',') => {
+                let mut list = ListState::default();
+                list.select(Some(0));
+                state.settings_modal = Some(SettingsModalState {
+                    list,
+                    editing_prefix: None,
+                });
+            }
+            KeyCode::Char('?') => {
+                state.help_open = true;
+            }
             KeyCode::Char('H') => {
                 let hosts = state.merged_hosts(&snap.shared_hosts);
                 let active_canon = canonical_endpoint(&state.current_endpoint);
@@ -1874,10 +2364,7 @@ fn cycle_pane(host: &HostConnection, snap: &Snapshot) {
 }
 
 fn handle_mouse(host: &HostConnection, snap: &Snapshot, state: &TuiState, mouse: MouseEvent) {
-    if state.session_picker.is_some()
-        || state.host_switcher.is_some()
-        || state.confirm_close.is_some()
-    {
+    if state.has_overlay() {
         return;
     }
     let Some(session) = &snap.session_id else {
@@ -2123,12 +2610,20 @@ fn sync_terminal_chrome(snap: &Snapshot, state: &mut TuiState) {
         let _ = execute!(stdout, SetTitle(title));
     }
 
-    let focused_cursor = snap
-        .panes
-        .iter()
-        .find(|p| p.focused)
-        .and_then(|p| p.frame.as_ref())
-        .map(|f| (f.cursor_shape, f.cursor_steady));
+    let focused_cursor = if state.settings.terminal.cursor_force {
+        let shape = match state.settings.terminal.cursor_style {
+            RexCursorStyle::Block => CursorShape::Block,
+            RexCursorStyle::Bar => CursorShape::Bar,
+            RexCursorStyle::Underline => CursorShape::Underline,
+        };
+        Some((shape, false))
+    } else {
+        snap.panes
+            .iter()
+            .find(|p| p.focused)
+            .and_then(|p| p.frame.as_ref())
+            .map(|f| (f.cursor_shape, f.cursor_steady))
+    };
     if focused_cursor != state.last_cursor_style {
         state.last_cursor_style = focused_cursor;
         if let Some((shape, steady)) = focused_cursor {
