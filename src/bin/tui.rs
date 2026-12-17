@@ -95,6 +95,7 @@ struct TuiConfig {
     mouse_capture: bool,
     scroll_step: usize,
     show_status_bar: bool,
+    sidebar_width: u16,
     hosts: Vec<TuiHostConfig>,
 }
 
@@ -105,6 +106,7 @@ impl Default for TuiConfig {
             mouse_capture: true,
             scroll_step: 12,
             show_status_bar: true,
+            sidebar_width: 26,
             hosts: Vec::new(),
         }
     }
@@ -292,12 +294,31 @@ struct SettingsModalState {
     editing_prefix: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+enum SidebarAction {
+    SwitchHost(HostEntry),
+    SelectSession(String),
+    SelectTab { session: String, window: String },
+}
+
+#[derive(Clone, Debug)]
+struct SidebarRow {
+    label: String,
+    indicator: TabIndicator,
+    active: bool,
+    action: SidebarAction,
+}
+
 struct TuiState {
     prefix: PrefixKey,
     prefix_active: bool,
     tui_config: TuiConfig,
     settings: Settings,
     settings_path: PathBuf,
+    sidebar_focused: bool,
+    sidebar_list: ListState,
+    last_sidebar_rect: Option<Rect>,
+    last_sidebar_rows: Vec<SidebarRow>,
     session_picker: Option<ListState>,
     host_switcher: Option<HostSwitcherState>,
     settings_modal: Option<SettingsModalState>,
@@ -334,6 +355,10 @@ impl TuiState {
             tui_config,
             settings,
             settings_path,
+            sidebar_focused: false,
+            sidebar_list: ListState::default(),
+            last_sidebar_rect: None,
+            last_sidebar_rows: Vec::new(),
             session_picker: None,
             host_switcher: None,
             settings_modal: None,
@@ -770,7 +795,28 @@ fn run_loop(
             || state.copy_mode.is_some()
             || state.search.is_some()
             || state.copy_notice.is_some();
-        let snap = capture_snapshot(host, area, show_bar);
+        let (sidebar_rect, pane_area, status_rect) = compute_layout(area, show_bar, state);
+        let snap = capture_snapshot(host, pane_area);
+        state.last_sidebar_rect = sidebar_rect;
+        state.last_sidebar_rows = if sidebar_rect.is_some() {
+            build_sidebar_rows(&snap, state)
+        } else {
+            Vec::new()
+        };
+        if state.last_sidebar_rows.is_empty() {
+            state.sidebar_list.select(None);
+        } else if state
+            .sidebar_list
+            .selected()
+            .is_none_or(|i| i >= state.last_sidebar_rows.len())
+        {
+            let active_idx = state
+                .last_sidebar_rows
+                .iter()
+                .position(|r| r.active)
+                .unwrap_or(0);
+            state.sidebar_list.select(Some(active_idx));
+        }
 
         for yanked in &snap.yanked_texts {
             copy_to_clipboard_osc52(yanked);
@@ -794,7 +840,17 @@ fn run_loop(
             .collect();
 
         let endpoint_display = state.current_endpoint.clone();
-        terminal.draw(|f| render(f, &snap, &endpoint_display, state))?;
+        terminal.draw(|f| {
+            render(
+                f,
+                &snap,
+                &endpoint_display,
+                state,
+                sidebar_rect,
+                pane_area,
+                status_rect,
+            )
+        })?;
         sync_terminal_chrome(&snap, state);
 
         if event::poll(Duration::from_millis(25))? {
@@ -834,12 +890,7 @@ fn run_loop(
     Ok(())
 }
 
-fn capture_snapshot(host: &HostConnection, area: Rect, show_bar: bool) -> Snapshot {
-    let body = if show_bar && area.height > 1 {
-        Rect::new(area.x, area.y, area.width, area.height - 1)
-    } else {
-        area
-    };
+fn capture_snapshot(host: &HostConnection, body: Rect) -> Snapshot {
 
     let model = host.model.lock().expect("host model");
     let connected = model.connected;
@@ -1043,19 +1094,8 @@ fn sync_pane_sizes(
     }
 }
 
-fn render(
-    f: &mut ratatui::Frame<'_>,
-    snap: &Snapshot,
-    endpoint: &str,
-    state: &mut TuiState,
-) {
-    let area = f.area();
-    let show_bar = state.tui_config.show_status_bar
-        || state.prefix_active
-        || state.copy_mode.is_some()
-        || state.search.is_some()
-        || state.copy_notice.is_some();
-    let (main_area, status_area) = if show_bar && area.height > 1 {
+fn compute_layout(area: Rect, show_bar: bool, state: &TuiState) -> (Option<Rect>, Rect, Option<Rect>) {
+    let (body_area, status_rect) = if show_bar && area.height > 1 {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(1), Constraint::Length(1)])
@@ -1064,6 +1104,39 @@ fn render(
     } else {
         (area, None)
     };
+
+    if state.settings.sidebar_open && body_area.width >= 40 {
+        let sb_w = state
+            .tui_config
+            .sidebar_width
+            .clamp(18, 48)
+            .min(body_area.width / 2);
+        let sidebar_rect = Rect::new(body_area.x, body_area.y, sb_w, body_area.height);
+        let pane_area = Rect::new(
+            body_area.x + sb_w,
+            body_area.y,
+            body_area.width - sb_w,
+            body_area.height,
+        );
+        (Some(sidebar_rect), pane_area, status_rect)
+    } else {
+        (None, body_area, status_rect)
+    }
+}
+
+fn render(
+    f: &mut ratatui::Frame<'_>,
+    snap: &Snapshot,
+    endpoint: &str,
+    state: &mut TuiState,
+    sidebar_rect: Option<Rect>,
+    main_area: Rect,
+    status_area: Option<Rect>,
+) {
+    let full_area = f.area();
+    if let Some(sb_rect) = sidebar_rect {
+        render_sidebar(f, state, sb_rect);
+    }
 
     if snap.panes.is_empty() {
         let msg = if snap.connected {
@@ -1093,7 +1166,7 @@ fn render(
             };
 
             if let Some(frame) = &pane.frame {
-                let show_cursor = pane.focused && !state.has_overlay();
+                let show_cursor = pane.focused && !state.has_overlay() && !state.sidebar_focused;
                 render_vt_frame(f, frame, content, show_cursor);
             } else {
                 let loading = Paragraph::new("Attaching terminal stream...")
@@ -1108,26 +1181,26 @@ fn render(
     }
 
     if let Some(picker_state) = &mut state.session_picker {
-        render_session_picker(f, snap, picker_state, main_area);
+        render_session_picker(f, snap, picker_state, full_area);
     }
 
     if let Some(switcher) = &mut state.host_switcher {
-        render_host_switcher(f, switcher, &state.current_endpoint, main_area);
+        render_host_switcher(f, switcher, &state.current_endpoint, full_area);
     }
 
     if state.settings_modal.is_some() {
         let rows = settings_rows(state);
         if let Some(modal) = &mut state.settings_modal {
-            render_settings_modal(f, &rows, modal, main_area);
+            render_settings_modal(f, &rows, modal, full_area);
         }
     }
 
     if state.help_open {
-        render_help_modal(f, &state.prefix.label, main_area);
+        render_help_modal(f, &state.prefix.label, full_area);
     }
 
     if let Some(confirm) = &state.confirm_close {
-        render_close_confirm(f, confirm, main_area);
+        render_close_confirm(f, confirm, full_area);
     }
 }
 
@@ -1560,6 +1633,16 @@ fn settings_rows(state: &TuiState) -> Vec<(&'static str, String, &'static str)> 
             "tui.json",
         ),
         (
+            "Sidebar",
+            if state.settings.sidebar_open {
+                "open"
+            } else {
+                "closed"
+            }
+            .into(),
+            "workspace.json",
+        ),
+        (
             "Sync Shared Hosts",
             if state.settings.sync_shared_hosts { "on" } else { "off" }.into(),
             "workspace.json",
@@ -1683,6 +1766,7 @@ fn render_help_modal(f: &mut ratatui::Frame<'_>, prefix_label: &str, area: Rect)
         Line::from("  PgUp / PgDn    Scroll up / down"),
         Line::from("  s / c          Session picker / new session"),
         Line::from("  H              Host switcher (saved + shared + custom)"),
+        Line::from("  b / e          Toggle sidebar / focus sidebar"),
         Line::from("  ,              Settings (tui.json + workspace.json)"),
         Line::from("  ? / q          This help / detach & quit"),
     ];
@@ -1702,6 +1786,132 @@ fn render_help_modal(f: &mut ratatui::Frame<'_>, prefix_label: &str, area: Rect)
             .border_style(Style::default().fg(Color::Cyan)),
     );
     f.render_widget(modal, popup);
+}
+
+fn build_sidebar_rows(snap: &Snapshot, state: &TuiState) -> Vec<SidebarRow> {
+    let mut rows = Vec::new();
+    let hosts = state.merged_hosts(&snap.shared_hosts);
+    let active_canon = canonical_endpoint(&state.current_endpoint);
+
+    for host in hosts {
+        let is_active_host = canonical_endpoint(&host.endpoint) == active_canon;
+        let host_prefix = if is_active_host { "▾" } else { "▸" };
+        rows.push(SidebarRow {
+            label: format!("{host_prefix} {}", host.label),
+            indicator: TabIndicator::None,
+            active: is_active_host && snap.session_id.is_none(),
+            action: SidebarAction::SwitchHost(host),
+        });
+
+        if is_active_host {
+            for sess in &snap.sessions {
+                let is_active_sess = snap.session_id.as_deref() == Some(sess.id.as_str());
+                let sess_prefix = if is_active_sess { "▾" } else { "▸" };
+                rows.push(SidebarRow {
+                    label: format!("  {sess_prefix} {}", sess.label),
+                    indicator: TabIndicator::None,
+                    active: is_active_sess && snap.tabs.is_empty(),
+                    action: SidebarAction::SelectSession(sess.id.clone()),
+                });
+
+                if is_active_sess {
+                    for (idx, tab) in snap.tabs.iter().enumerate() {
+                        rows.push(SidebarRow {
+                            label: format!("    {}:{}", idx + 1, tab.label),
+                            indicator: tab.indicator,
+                            active: tab.active,
+                            action: SidebarAction::SelectTab {
+                                session: sess.id.clone(),
+                                window: tab.id.clone(),
+                            },
+                        });
+                    }
+                }
+            }
+        }
+    }
+    rows
+}
+
+fn render_sidebar(f: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect) {
+    let border_style = if state.sidebar_focused {
+        Style::default().fg(Color::Cyan)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let items: Vec<ListItem> = state
+        .last_sidebar_rows
+        .iter()
+        .map(|row| {
+            let suffix = match row.indicator {
+                TabIndicator::None => String::new(),
+                TabIndicator::Done => " ✓".into(),
+                TabIndicator::Working => " *".into(),
+                TabIndicator::Error => " !".into(),
+                TabIndicator::Blocked => " ?".into(),
+                TabIndicator::Progress(p) => format!(" {p}%"),
+                TabIndicator::Indeterminate => " …".into(),
+            };
+            let style = if row.active {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            ListItem::new(format!("{}{}", row.label, suffix)).style(style)
+        })
+        .collect();
+
+    let title = if state.sidebar_focused {
+        " Explorer (Enter/Esc) "
+    } else {
+        " Explorer "
+    };
+    let highlight = if state.sidebar_focused {
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().add_modifier(Modifier::BOLD)
+    };
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .title(title)
+                .borders(Borders::ALL)
+                .border_style(border_style),
+        )
+        .highlight_style(highlight);
+    f.render_stateful_widget(list, area, &mut state.sidebar_list);
+}
+
+fn activate_sidebar_row(host: &HostConnection, state: &mut TuiState, idx: usize) {
+    let Some(row) = state.last_sidebar_rows.get(idx).cloned() else {
+        return;
+    };
+    match row.action {
+        SidebarAction::SwitchHost(entry) => {
+            if canonical_endpoint(&entry.endpoint) != canonical_endpoint(&state.current_endpoint) {
+                state.pending_switch = Some(entry);
+            }
+        }
+        SidebarAction::SelectSession(session_id) => {
+            let _ = host.commands.send(HostCommand::Select(session_id.clone()));
+            state
+                .settings
+                .sessions
+                .insert(canonical_endpoint(&state.current_endpoint), session_id);
+            state.save_settings();
+        }
+        SidebarAction::SelectTab { session, window } => {
+            let _ = host.commands.send(HostCommand::Request {
+                method: "session.focus_window".into(),
+                payload: json!({"session_id": session, "window_id": window}),
+            });
+        }
+    }
 }
 
 fn render_close_confirm(f: &mut ratatui::Frame<'_>, confirm: &CloseConfirm, area: Rect) {
@@ -1794,7 +2004,7 @@ fn handle_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key:
             return;
         }
 
-        let row_count = 10usize;
+        let row_count = 11usize;
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 state.settings_modal = None;
@@ -1844,30 +2054,37 @@ fn handle_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key:
                         state.save_tui_config();
                     }
                     4 => {
+                        state.settings.sidebar_open = !state.settings.sidebar_open;
+                        if !state.settings.sidebar_open {
+                            state.sidebar_focused = false;
+                        }
+                        state.save_settings();
+                    }
+                    5 => {
                         state.settings.sync_shared_hosts = !state.settings.sync_shared_hosts;
                         if state.settings.sync_shared_hosts {
                             let _ = host.commands.send(HostCommand::WatchSharedHosts);
                         }
                         state.save_settings();
                     }
-                    5 => {
+                    6 => {
                         state.settings.local_rex_config = !state.settings.local_rex_config;
                         state.save_settings();
                     }
-                    6 => {
+                    7 => {
                         state.settings.generated_titles = !state.settings.generated_titles;
                         state.save_settings();
                     }
-                    7 => {
+                    8 => {
                         state.settings.agent_session_naming = !state.settings.agent_session_naming;
                         state.save_settings();
                     }
-                    8 => {
+                    9 => {
                         state.settings.terminal.cursor_force = !state.settings.terminal.cursor_force;
                         state.last_cursor_style = None;
                         state.save_settings();
                     }
-                    9 => {
+                    10 => {
                         state.settings.terminal.cursor_style =
                             match state.settings.terminal.cursor_style {
                                 RexCursorStyle::Block => RexCursorStyle::Bar,
@@ -2110,6 +2327,57 @@ fn handle_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key:
         }
     }
 
+    if state.sidebar_focused && !state.prefix_active {
+        if key.code == state.prefix.code && key.modifiers == state.prefix.modifiers {
+            state.prefix_active = true;
+            return;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('q') => {
+                state.sidebar_focused = false;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                let len = state.last_sidebar_rows.len();
+                if len > 0 {
+                    let next = state
+                        .sidebar_list
+                        .selected()
+                        .map_or(0, |i| i.saturating_sub(1));
+                    state.sidebar_list.select(Some(next));
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let len = state.last_sidebar_rows.len();
+                if len > 0 {
+                    let next = state
+                        .sidebar_list
+                        .selected()
+                        .map_or(0, |i| (i + 1).min(len - 1));
+                    state.sidebar_list.select(Some(next));
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(idx) = state.sidebar_list.selected() {
+                    activate_sidebar_row(host, state, idx);
+                }
+            }
+            KeyCode::Char('b') => {
+                state.settings.sidebar_open = false;
+                state.sidebar_focused = false;
+                state.save_settings();
+            }
+            KeyCode::Char('n') => new_tab(host, snap),
+            KeyCode::Char('c') => {
+                let _ = host.commands.send(HostCommand::CreateSession {
+                    label: None,
+                    shell: None,
+                });
+            }
+            _ => {}
+        }
+        return;
+    }
+
     state.copy_notice = None;
 
     if state.prefix_active {
@@ -2129,6 +2397,20 @@ fn handle_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key:
                     list,
                     editing_prefix: None,
                 });
+            }
+            KeyCode::Char('b') => {
+                state.settings.sidebar_open = !state.settings.sidebar_open;
+                if !state.settings.sidebar_open {
+                    state.sidebar_focused = false;
+                }
+                state.save_settings();
+            }
+            KeyCode::Char('e') => {
+                if !state.settings.sidebar_open {
+                    state.settings.sidebar_open = true;
+                    state.save_settings();
+                }
+                state.sidebar_focused = !state.sidebar_focused;
             }
             KeyCode::Char('?') => {
                 state.help_open = true;
@@ -2363,9 +2645,31 @@ fn cycle_pane(host: &HostConnection, snap: &Snapshot) {
     }
 }
 
-fn handle_mouse(host: &HostConnection, snap: &Snapshot, state: &TuiState, mouse: MouseEvent) {
+fn handle_mouse(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, mouse: MouseEvent) {
     if state.has_overlay() {
         return;
+    }
+    if let Some(sb) = state.last_sidebar_rect
+        && mouse.column >= sb.x
+        && mouse.column < sb.right()
+        && mouse.row >= sb.y
+        && mouse.row < sb.bottom()
+    {
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+            state.sidebar_focused = true;
+            if mouse.row > sb.y && mouse.row + 1 < sb.bottom() {
+                let rel_row = (mouse.row - sb.y - 1) as usize;
+                let idx = state.sidebar_list.offset() + rel_row;
+                if idx < state.last_sidebar_rows.len() {
+                    state.sidebar_list.select(Some(idx));
+                    activate_sidebar_row(host, state, idx);
+                }
+            }
+        }
+        return;
+    }
+    if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+        state.sidebar_focused = false;
     }
     let Some(session) = &snap.session_id else {
         return;
