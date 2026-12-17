@@ -30,8 +30,10 @@ use rex_rune::{
         Command, HostCommand, HostConnection, HumanClose, NewSession,
         activity::{ProgramState, TerminalProgress},
         hosts::SharedHostState,
+        server_info::ServerInfo,
+        tailscale::TailscaleAction,
     },
-    hosts::canonical_endpoint,
+    hosts::{SharedHost, canonical_endpoint},
     layout::{self, Side},
     platform,
     settings::{Host, Settings, terminal::CursorStyle as RexCursorStyle, validate_host},
@@ -237,6 +239,18 @@ struct TabSummary {
     indicator: TabIndicator,
 }
 
+struct ServerSnapshot {
+    epoch: u64,
+    server_info: ServerInfo,
+    tailscale_in_flight: bool,
+    tailscale_result: Option<String>,
+    pairing_in_flight: bool,
+    pairing_result: Option<String>,
+    pairing_active: bool,
+    pairing_qr_lines: Vec<String>,
+    shared_raw: Vec<SharedHost>,
+}
+
 struct Snapshot {
     connected: bool,
     status: String,
@@ -245,6 +259,7 @@ struct Snapshot {
     session_label: String,
     sessions: Vec<SessionSummary>,
     shared_hosts: Vec<HostEntry>,
+    server: ServerSnapshot,
     active_window_id: Option<String>,
     tabs: Vec<TabSummary>,
     panes: Vec<PaneView>,
@@ -283,10 +298,28 @@ enum CloseConfirm {
     },
 }
 
+struct HostEditState {
+    original_endpoint: String,
+    field: usize,
+    label: String,
+    endpoint: String,
+    shell: String,
+    remote_control: bool,
+    prompts: bool,
+    editing_text: bool,
+}
+
 struct HostSwitcherState {
     list: ListState,
     hosts: Vec<HostEntry>,
     custom_input: Option<String>,
+    edit: Option<HostEditState>,
+}
+
+struct ServerPanelState {
+    list: ListState,
+    confirm_stop: bool,
+    show_qr: bool,
 }
 
 struct SettingsModalState {
@@ -342,7 +375,9 @@ struct TuiState {
     tab_menu: Option<TabMenuState>,
     session_picker: Option<ListState>,
     host_switcher: Option<HostSwitcherState>,
+    server_panel: Option<ServerPanelState>,
     settings_modal: Option<SettingsModalState>,
+    next_write_id: u64,
     help_open: bool,
     base_hosts: Vec<HostEntry>,
     current_endpoint: String,
@@ -384,7 +419,9 @@ impl TuiState {
             tab_menu: None,
             session_picker: None,
             host_switcher: None,
+            server_panel: None,
             settings_modal: None,
+            next_write_id: 1,
             help_open: false,
             base_hosts,
             current_endpoint,
@@ -406,6 +443,7 @@ impl TuiState {
     fn has_overlay(&self) -> bool {
         self.session_picker.is_some()
             || self.host_switcher.is_some()
+            || self.server_panel.is_some()
             || self.settings_modal.is_some()
             || self.tab_menu.is_some()
             || self.help_open
@@ -942,19 +980,39 @@ fn capture_snapshot(host: &HostConnection, body: Rect) -> Snapshot {
         })
         .collect();
 
-    let shared_hosts = match &model.shared {
-        SharedHostState::Loaded(list) => list
-            .hosts
-            .iter()
-            .filter_map(|h| {
-                h.first_valid_endpoint().map(|endpoint| HostEntry {
-                    label: h.label.clone(),
-                    endpoint,
-                    source: "shared",
+    let (shared_hosts, shared_raw) = match &model.shared {
+        SharedHostState::Loaded(list) => {
+            let entries = list
+                .hosts
+                .iter()
+                .filter_map(|h| {
+                    h.first_valid_endpoint().map(|endpoint| HostEntry {
+                        label: h.label.clone(),
+                        endpoint,
+                        source: "shared",
+                    })
                 })
-            })
-            .collect(),
-        _ => Vec::new(),
+                .collect();
+            (entries, list.hosts.clone())
+        }
+        _ => (Vec::new(), Vec::new()),
+    };
+
+    let pairing_qr_lines = model
+        .pairing_symbol
+        .as_ref()
+        .map(qr_half_block_lines)
+        .unwrap_or_default();
+    let server = ServerSnapshot {
+        epoch: model.connection_epoch,
+        server_info: model.server_info.clone(),
+        tailscale_in_flight: model.tailscale_in_flight,
+        tailscale_result: model.tailscale_result.clone(),
+        pairing_in_flight: model.pairing_in_flight,
+        pairing_result: model.pairing_result.clone(),
+        pairing_active: model.pairing_link.is_some(),
+        pairing_qr_lines,
+        shared_raw,
     };
 
     let active_window_id = session_id
@@ -1058,6 +1116,7 @@ fn capture_snapshot(host: &HostConnection, body: Rect) -> Snapshot {
         session_label,
         sessions,
         shared_hosts,
+        server,
         active_window_id,
         tabs,
         panes,
@@ -1212,6 +1271,10 @@ fn render(
 
     if let Some(switcher) = &mut state.host_switcher {
         render_host_switcher(f, switcher, &state.current_endpoint, full_area);
+    }
+
+    if let Some(panel) = &mut state.server_panel {
+        render_server_panel(f, snap, panel, &state.current_host_label, full_area);
     }
 
     if state.settings_modal.is_some() {
@@ -1578,6 +1641,62 @@ fn render_host_switcher(
     current_endpoint: &str,
     area: Rect,
 ) {
+    if let Some(edit) = &switcher.edit {
+        let width = area.width.min(68).max(34);
+        let height = 9.min(area.height);
+        let popup = Rect::new(
+            area.x + (area.width.saturating_sub(width)) / 2,
+            area.y + (area.height.saturating_sub(height)) / 2,
+            width,
+            height,
+        );
+        f.render_widget(Clear, popup);
+        let marker = |idx: usize| -> &'static str {
+            if edit.field == idx {
+                if edit.editing_text { "> " } else { "* " }
+            } else {
+                "  "
+            }
+        };
+        let shell_disp = if edit.shell.is_empty() {
+            "(default)"
+        } else {
+            edit.shell.as_str()
+        };
+        let lines = vec![
+            Line::from(format!("{}Label:          {}", marker(0), edit.label)),
+            Line::from(format!("{}Endpoint:       {}", marker(1), edit.endpoint)),
+            Line::from(format!("{}Default Shell:  {}", marker(2), shell_disp)),
+            Line::from(format!(
+                "{}Remote Control: {}",
+                marker(3),
+                if edit.remote_control { "on" } else { "off" }
+            )),
+            Line::from(format!(
+                "{}Prompts:        {}",
+                marker(4),
+                if edit.prompts { "on" } else { "off" }
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                if edit.editing_text {
+                    "Type text   Enter: confirm field   Esc: stop editing"
+                } else {
+                    "j/k: field   Enter/Space: edit/toggle   s: save   Esc: cancel"
+                },
+                Style::default().fg(Color::DarkGray),
+            )),
+        ];
+        let dialog = Paragraph::new(lines).block(
+            Block::default()
+                .title(" Edit Host ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan)),
+        );
+        f.render_widget(dialog, popup);
+        return;
+    }
+
     if let Some(input) = &switcher.custom_input {
         let width = area.width.min(68).max(32);
         let height = 5.min(area.height);
@@ -1632,7 +1751,7 @@ fn render_host_switcher(
     let list = List::new(items)
         .block(
             Block::default()
-                .title(" Hosts (Enter: switch, a: add, d: delete, Esc: close) ")
+                .title(" Hosts (Enter: switch, a: add, e: edit, d: del, p: sync, Esc: close) ")
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Cyan)),
         )
@@ -1706,6 +1825,230 @@ fn render_tab_menu(f: &mut ratatui::Frame<'_>, menu: &mut TabMenuState, area: Re
                 .add_modifier(Modifier::BOLD),
         );
     f.render_stateful_widget(list, popup, &mut menu.list);
+}
+
+fn qr_half_block_lines(symbol: &rex_rune::qr::Symbol) -> Vec<String> {
+    let n = symbol.size();
+    let mut lines = Vec::new();
+    let mut y = 0usize;
+    while y < n {
+        let mut row = String::with_capacity(n);
+        for x in 0..n {
+            let top = symbol.dark(x, y);
+            let bot = y + 1 < n && symbol.dark(x, y + 1);
+            let ch = match (top, bot) {
+                (true, true) => '█',
+                (true, false) => '▀',
+                (false, true) => '▄',
+                (false, false) => ' ',
+            };
+            row.push(ch);
+        }
+        lines.push(row);
+        y += 2;
+    }
+    lines
+}
+
+#[derive(Clone, Copy)]
+enum ServerAction {
+    InfoOnly,
+    ReloadConfig,
+    ToggleTailscale,
+    ToggleTailnetMembers,
+    ToggleOutbound,
+    TailscaleLogin,
+    OpenPairing,
+    ClosePairing,
+    StopServer,
+}
+
+fn server_panel_items(snap: &Snapshot) -> Vec<(String, ServerAction)> {
+    let mut items = Vec::new();
+    let build = snap.server.server_info.build.reported();
+    let proc_info = snap.server.server_info.process.reported();
+
+    let version_str = build
+        .and_then(|b| b.rex_version.as_deref())
+        .unwrap_or("unknown");
+    let platform_str = build
+        .and_then(|b| b.platform.as_deref())
+        .unwrap_or("-");
+    items.push((
+        format!("Version: {version_str} ({platform_str})"),
+        ServerAction::InfoOnly,
+    ));
+
+    let pid_str = proc_info
+        .and_then(|p| p.pid)
+        .map_or_else(|| "-".into(), |p| p.to_string());
+    let listeners = proc_info.map_or(0, |p| p.listeners.len());
+    items.push((
+        format!("PID: {pid_str}   Listeners: {listeners}   Epoch: {}", snap.server.epoch),
+        ServerAction::InfoOnly,
+    ));
+
+    items.push(("Reload Server Config".into(), ServerAction::ReloadConfig));
+
+    if let Some(ts) = proc_info.and_then(|p| p.tailscale.as_ref()) {
+        let busy = if snap.server.tailscale_in_flight {
+            " (busy...)"
+        } else {
+            ""
+        };
+        items.push((
+            format!("Tailscale: {}{busy}  [toggle on/off]", ts.state),
+            ServerAction::ToggleTailscale,
+        ));
+        if let Some(dns) = ts.dns_name.as_deref() {
+            items.push((format!("  DNS: {dns}"), ServerAction::InfoOnly));
+        }
+        items.push((
+            format!(
+                "  Tailnet Members: {}",
+                if ts.allow_tailnet_members { "allowed" } else { "owner-only" }
+            ),
+            ServerAction::ToggleTailnetMembers,
+        ));
+        if let Some(outbound) = ts.outbound {
+            items.push((
+                format!("  Outbound Proxy: {}", if outbound { "on" } else { "off" }),
+                ServerAction::ToggleOutbound,
+            ));
+        }
+        if ts.state == "needs_login" || ts.auth_url.is_some() {
+            let suffix = ts.auth_url.as_deref().unwrap_or("request login link");
+            items.push((
+                format!("  Tailscale Login: {suffix}"),
+                ServerAction::TailscaleLogin,
+            ));
+        }
+    } else {
+        items.push(("Tailscale: unavailable on this connection".into(), ServerAction::InfoOnly));
+    }
+
+    if proc_info.and_then(|p| p.pairing.as_ref()).is_some() {
+        if snap.server.pairing_active {
+            items.push(("Pairing Active (show QR)".into(), ServerAction::OpenPairing));
+            items.push(("Close Pairing".into(), ServerAction::ClosePairing));
+        } else {
+            items.push((
+                if snap.server.pairing_in_flight {
+                    "Open Device Pairing (opening...)".into()
+                } else {
+                    "Open Device Pairing (QR)".into()
+                },
+                ServerAction::OpenPairing,
+            ));
+        }
+    }
+
+    if let Some(res) = &snap.server.tailscale_result {
+        items.push((format!("  Tailscale Note: {res}"), ServerAction::InfoOnly));
+    }
+    if let Some(res) = &snap.server.pairing_result {
+        items.push((format!("  Pairing Note: {res}"), ServerAction::InfoOnly));
+    }
+
+    items.push(("Stop Rex Server".into(), ServerAction::StopServer));
+    items
+}
+
+fn render_server_panel(
+    f: &mut ratatui::Frame<'_>,
+    snap: &Snapshot,
+    panel: &mut ServerPanelState,
+    host_label: &str,
+    area: Rect,
+) {
+    if panel.show_qr && !snap.server.pairing_qr_lines.is_empty() {
+        let qr_w = snap.server.pairing_qr_lines.first().map_or(20, |l| l.chars().count()) as u16;
+        let width = area.width.min(qr_w + 6).max(32);
+        let height = area.height.min(snap.server.pairing_qr_lines.len() as u16 + 6).max(10);
+        let popup = Rect::new(
+            area.x + (area.width.saturating_sub(width)) / 2,
+            area.y + (area.height.saturating_sub(height)) / 2,
+            width,
+            height,
+        );
+        f.render_widget(Clear, popup);
+        let lines: Vec<Line> = snap
+            .server
+            .pairing_qr_lines
+            .iter()
+            .map(|l| Line::from(format!("  {l}")))
+            .collect();
+        let dialog = Paragraph::new(lines).block(
+            Block::default()
+                .title(" Device Pairing QR (Esc: back) ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan)),
+        );
+        f.render_widget(dialog, popup);
+        return;
+    }
+
+    if panel.confirm_stop {
+        let width = area.width.min(48).max(30);
+        let height = 5.min(area.height);
+        let popup = Rect::new(
+            area.x + (area.width.saturating_sub(width)) / 2,
+            area.y + (area.height.saturating_sub(height)) / 2,
+            width,
+            height,
+        );
+        f.render_widget(Clear, popup);
+        let text = vec![
+            Line::from(Span::styled(
+                format!("Stop Rex server on {host_label}?"),
+                Style::default().add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                "y / Enter: stop server   n / Esc: cancel",
+                Style::default().fg(Color::DarkGray),
+            )),
+        ];
+        let dialog = Paragraph::new(text).block(
+            Block::default()
+                .title(" Confirm Stop Server ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Red)),
+        );
+        f.render_widget(dialog, popup);
+        return;
+    }
+
+    let rows = server_panel_items(snap);
+    let width = area.width.min(76).max(40);
+    let height = area.height.min((rows.len() as u16 + 4).max(10));
+    let popup = Rect::new(
+        area.x + (area.width.saturating_sub(width)) / 2,
+        area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    );
+    f.render_widget(Clear, popup);
+
+    let items: Vec<ListItem> = rows
+        .into_iter()
+        .map(|(text, _)| ListItem::new(format!("  {text}")))
+        .collect();
+
+    let title = format!(" Server: {host_label} (Enter: action, q/Esc: close) ");
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .title(title)
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan)),
+        )
+        .highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        );
+    f.render_stateful_widget(list, popup, &mut panel.list);
 }
 
 fn execute_tab_menu_action(
@@ -1905,6 +2248,7 @@ fn render_help_modal(f: &mut ratatui::Frame<'_>, prefix_label: &str, area: Rect)
         Line::from("  PgUp / PgDn    Scroll up / down"),
         Line::from("  s / c          Session picker / new session"),
         Line::from("  H              Host switcher (saved + shared + custom)"),
+        Line::from("  I              Server info, Tailscale, & Device Pairing"),
         Line::from("  b / e          Toggle sidebar / focus sidebar"),
         Line::from("  ,              Settings (tui.json + workspace.json)"),
         Line::from("  ? / q          This help / detach & quit"),
@@ -2296,7 +2640,231 @@ fn handle_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key:
         return;
     }
 
-    if let Some(switcher) = &mut state.host_switcher {
+    if let Some(mut panel) = state.server_panel.take() {
+        if panel.show_qr {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter) {
+                panel.show_qr = false;
+            }
+            state.server_panel = Some(panel);
+            return;
+        }
+        if panel.confirm_stop {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    let _ = host.commands.send(HostCommand::StopServer {
+                        epoch: snap.server.epoch,
+                    });
+                    state.copy_notice = Some("Sent StopServer".into());
+                    return;
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => {
+                    panel.confirm_stop = false;
+                    state.server_panel = Some(panel);
+                }
+                _ => {
+                    state.server_panel = Some(panel);
+                }
+            }
+            return;
+        }
+
+        let rows = server_panel_items(snap);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => return,
+            KeyCode::Up | KeyCode::Char('k') => {
+                if !rows.is_empty() {
+                    let next = panel.list.selected().map_or(0, |i| i.saturating_sub(1));
+                    panel.list.select(Some(next));
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if !rows.is_empty() {
+                    let next = panel.list.selected().map_or(0, |i| (i + 1).min(rows.len() - 1));
+                    panel.list.select(Some(next));
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if let Some(idx) = panel.list.selected()
+                    && let Some(action) = rows.get(idx).map(|(_, a)| *a)
+                {
+                    let epoch = snap.server.epoch;
+                    let ts = snap
+                        .server
+                        .server_info
+                        .process
+                        .reported()
+                        .and_then(|p| p.tailscale.as_ref());
+                    match action {
+                        ServerAction::InfoOnly => {}
+                        ServerAction::ReloadConfig => {
+                            let _ = host.commands.send(HostCommand::ReloadConfig { epoch });
+                            state.copy_notice = Some("Reloading server config...".into());
+                        }
+                        ServerAction::ToggleTailscale => {
+                            if let Some(ts) = ts {
+                                let act = if ts.state == "disabled" || ts.state == "off" {
+                                    TailscaleAction::Enable {
+                                        allow_tailnet_members: ts.allow_tailnet_members,
+                                    }
+                                } else {
+                                    TailscaleAction::Disable
+                                };
+                                let _ = host.commands.send(HostCommand::Tailscale {
+                                    epoch,
+                                    action: act,
+                                });
+                            }
+                        }
+                        ServerAction::ToggleTailnetMembers => {
+                            if let Some(ts) = ts {
+                                let _ = host.commands.send(HostCommand::Tailscale {
+                                    epoch,
+                                    action: TailscaleAction::SetMemberAccess {
+                                        allow_tailnet_members: !ts.allow_tailnet_members,
+                                    },
+                                });
+                            }
+                        }
+                        ServerAction::ToggleOutbound => {
+                            if let Some(ts) = ts
+                                && let Some(outbound) = ts.outbound
+                            {
+                                let _ = host.commands.send(HostCommand::Tailscale {
+                                    epoch,
+                                    action: TailscaleAction::SetOutbound {
+                                        outbound: !outbound,
+                                    },
+                                });
+                            }
+                        }
+                        ServerAction::TailscaleLogin => {
+                            let _ = host.commands.send(HostCommand::Tailscale {
+                                epoch,
+                                action: TailscaleAction::Login,
+                            });
+                        }
+                        ServerAction::OpenPairing => {
+                            if snap.server.pairing_active
+                                && !snap.server.pairing_qr_lines.is_empty()
+                            {
+                                panel.show_qr = true;
+                            } else {
+                                let _ = host.commands.send(HostCommand::OpenPairing { epoch });
+                                panel.show_qr = true;
+                            }
+                        }
+                        ServerAction::ClosePairing => {
+                            let _ = host.commands.send(HostCommand::ClosePairing { epoch });
+                        }
+                        ServerAction::StopServer => {
+                            panel.confirm_stop = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        state.server_panel = Some(panel);
+        return;
+    }
+
+    if let Some(mut switcher) = state.host_switcher.take() {
+        if let Some(edit) = &mut switcher.edit {
+            if edit.editing_text {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Enter => {
+                        edit.editing_text = false;
+                    }
+                    KeyCode::Backspace => {
+                        match edit.field {
+                            0 => { edit.label.pop(); }
+                            1 => { edit.endpoint.pop(); }
+                            2 => { edit.shell.pop(); }
+                            _ => {}
+                        }
+                    }
+                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        match edit.field {
+                            0 => edit.label.push(c),
+                            1 => edit.endpoint.push(c),
+                            2 => edit.shell.push(c),
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+                state.host_switcher = Some(switcher);
+                return;
+            }
+
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    switcher.edit = None;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    edit.field = edit.field.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    edit.field = (edit.field + 1).min(4);
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => match edit.field {
+                    0..=2 => edit.editing_text = true,
+                    3 => edit.remote_control = !edit.remote_control,
+                    4 => edit.prompts = !edit.prompts,
+                    _ => {}
+                },
+                KeyCode::Char('s') => {
+                    let new_label = edit.label.trim().to_string();
+                    let new_ep = edit.endpoint.trim().to_string();
+                    let new_shell = (!edit.shell.trim().is_empty()).then(|| edit.shell.trim().to_string());
+                    if !new_label.is_empty() && !new_ep.is_empty() {
+                        let orig_canon = canonical_endpoint(&edit.original_endpoint);
+                        if let Some(saved) = state
+                            .settings
+                            .hosts
+                            .iter_mut()
+                            .find(|h| canonical_endpoint(&h.endpoint) == orig_canon)
+                        {
+                            saved.label = new_label.clone();
+                            saved.endpoint = new_ep.clone();
+                            saved.shell = new_shell;
+                            saved.remote_control = edit.remote_control;
+                            saved.prompts = edit.prompts;
+                            state.save_settings();
+                        } else if validate_host(&new_label, &new_ep).is_ok() {
+                            state.settings.hosts.push(Host {
+                                label: new_label.clone(),
+                                endpoint: new_ep.clone(),
+                                remote_control: edit.remote_control,
+                                prompts: edit.prompts,
+                                collapsed: false,
+                                shell: new_shell,
+                                shared: None,
+                            });
+                            state.save_settings();
+                        }
+                        if let Some(base) = state
+                            .base_hosts
+                            .iter_mut()
+                            .find(|h| canonical_endpoint(&h.endpoint) == orig_canon)
+                        {
+                            base.label = new_label.clone();
+                            base.endpoint = new_ep.clone();
+                        }
+                        if canonical_endpoint(&state.current_endpoint) == orig_canon {
+                            state.current_host_label = new_label;
+                        }
+                        switcher.hosts = state.merged_hosts(&snap.shared_hosts);
+                        switcher.edit = None;
+                        state.copy_notice = Some("Saved host changes".into());
+                    }
+                }
+                _ => {}
+            }
+            state.host_switcher = Some(switcher);
+            return;
+        }
+
         if let Some(input) = &mut switcher.custom_input {
             match key.code {
                 KeyCode::Esc => {
@@ -2351,7 +2919,7 @@ fn handle_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key:
                         }
                         state.pending_switch = Some(entry);
                     }
-                    state.host_switcher = None;
+                    return;
                 }
                 KeyCode::Backspace => {
                     input.pop();
@@ -2361,12 +2929,13 @@ fn handle_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key:
                 }
                 _ => {}
             }
+            state.host_switcher = Some(switcher);
             return;
         }
 
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
-                state.host_switcher = None;
+                return;
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 let len = switcher.hosts.len();
@@ -2385,48 +2954,101 @@ fn handle_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key:
             KeyCode::Enter => {
                 if let Some(idx) = switcher.list.selected()
                     && let Some(entry) = switcher.hosts.get(idx).cloned()
-                {
-                    if canonical_endpoint(&entry.endpoint)
+                    && canonical_endpoint(&entry.endpoint)
                         != canonical_endpoint(&state.current_endpoint)
-                    {
-                        state.pending_switch = Some(entry);
-                    }
+                {
+                    state.pending_switch = Some(entry);
                 }
-                state.host_switcher = None;
+                return;
             }
             KeyCode::Char('a') | KeyCode::Char('c') => {
                 switcher.custom_input = Some(String::new());
             }
+            KeyCode::Char('e') => {
+                if let Some(idx) = switcher.list.selected()
+                    && let Some(entry) = switcher.hosts.get(idx).cloned()
+                {
+                    let canon = canonical_endpoint(&entry.endpoint);
+                    let saved = state
+                        .settings
+                        .hosts
+                        .iter()
+                        .find(|h| canonical_endpoint(&h.endpoint) == canon);
+                    switcher.edit = Some(HostEditState {
+                        original_endpoint: entry.endpoint.clone(),
+                        field: 0,
+                        label: saved.map_or(entry.label, |h| h.label.clone()),
+                        endpoint: saved.map_or(entry.endpoint, |h| h.endpoint.clone()),
+                        shell: saved.and_then(|h| h.shell.clone()).unwrap_or_default(),
+                        remote_control: saved.is_some_and(|h| h.remote_control),
+                        prompts: saved.is_none_or(|h| h.prompts),
+                        editing_text: false,
+                    });
+                }
+            }
+            KeyCode::Char('p') => {
+                if let Some(idx) = switcher.list.selected()
+                    && let Some(entry) = switcher.hosts.get(idx).cloned()
+                {
+                    let id = state.next_write_id;
+                    state.next_write_id += 1;
+                    let _ = host.commands.send(HostCommand::PutSharedHost {
+                        id,
+                        epoch: snap.server.epoch,
+                        host: json!({
+                            "label": entry.label,
+                            "endpoints": [entry.endpoint],
+                        }),
+                    });
+                    state.copy_notice = Some(format!("Synced {} to server hosts", entry.label));
+                }
+            }
             KeyCode::Char('d') => {
                 if let Some(idx) = switcher.list.selected()
                     && let Some(entry) = switcher.hosts.get(idx).cloned()
-                    && (entry.source == "saved" || entry.source == "tui")
                 {
                     let target_canon = canonical_endpoint(&entry.endpoint);
-                    state
-                        .settings
-                        .hosts
-                        .retain(|h| canonical_endpoint(&h.endpoint) != target_canon);
-                    let _ = state.settings.save_merged(&state.settings_path);
-                    state
-                        .tui_config
-                        .hosts
-                        .retain(|h| canonical_endpoint(&h.endpoint) != target_canon);
-                    let _ = state.tui_config.save();
-                    state
-                        .base_hosts
-                        .retain(|h| canonical_endpoint(&h.endpoint) != target_canon);
-                    switcher.hosts.remove(idx);
-                    if switcher.hosts.is_empty() {
-                        switcher.list.select(None);
-                    } else {
-                        switcher.list.select(Some(idx.min(switcher.hosts.len() - 1)));
+                    if entry.source == "shared" {
+                        if let Some(shared) = snap.server.shared_raw.iter().find(|sh| {
+                            sh.first_valid_endpoint()
+                                .is_some_and(|ep| canonical_endpoint(&ep) == target_canon)
+                        }) {
+                            let id = state.next_write_id;
+                            state.next_write_id += 1;
+                            let _ = host.commands.send(HostCommand::RemoveSharedHost {
+                                id,
+                                epoch: snap.server.epoch,
+                                host_id: shared.id.clone(),
+                            });
+                            state.copy_notice = Some(format!("Removing shared host {}", entry.label));
+                        }
+                    } else if entry.source == "saved" || entry.source == "tui" {
+                        state
+                            .settings
+                            .hosts
+                            .retain(|h| canonical_endpoint(&h.endpoint) != target_canon);
+                        let _ = state.settings.save_merged(&state.settings_path);
+                        state
+                            .tui_config
+                            .hosts
+                            .retain(|h| canonical_endpoint(&h.endpoint) != target_canon);
+                        let _ = state.tui_config.save();
+                        state
+                            .base_hosts
+                            .retain(|h| canonical_endpoint(&h.endpoint) != target_canon);
+                        switcher.hosts.remove(idx);
+                        if switcher.hosts.is_empty() {
+                            switcher.list.select(None);
+                        } else {
+                            switcher.list.select(Some(idx.min(switcher.hosts.len() - 1)));
+                        }
+                        state.copy_notice = Some(format!("Removed host {}", entry.label));
                     }
-                    state.copy_notice = Some(format!("Removed host {}", entry.label));
                 }
             }
             _ => {}
         }
+        state.host_switcher = Some(switcher);
         return;
     }
 
@@ -2622,6 +3244,16 @@ fn handle_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key:
                     list,
                     hosts,
                     custom_input: None,
+                    edit: None,
+                });
+            }
+            KeyCode::Char('I') => {
+                let mut list = ListState::default();
+                list.select(Some(0));
+                state.server_panel = Some(ServerPanelState {
+                    list,
+                    confirm_stop: false,
+                    show_qr: false,
                 });
             }
             KeyCode::Char('s') => {
