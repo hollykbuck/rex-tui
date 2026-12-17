@@ -1,5 +1,6 @@
 //! Terminal UI client for Rex servers.
 use anyhow::Result;
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use clap::Parser;
 use crossterm::{
     event::{
@@ -22,13 +23,16 @@ use ratatui::{
 use rex_rune::{
     connection::{Command, HostCommand, HostConnection, HumanClose, NewSession},
     layout::{self, Side},
-    terminal::{Cell, Frame},
+    terminal::{
+        Cell, Frame,
+        copy_mode::{CopyModeInput, CopyModeOp, CopyMotion, CopyUnit},
+    },
     transport,
 };
 use serde_json::json;
 use std::{
     collections::HashMap,
-    io::{self, Stdout},
+    io::{self, Stdout, Write},
     sync::Arc,
     time::Duration,
 };
@@ -85,6 +89,8 @@ struct PaneView {
     rect: Rect,
     focused: bool,
     frame: Option<Arc<Frame>>,
+    restore_generation: u64,
+    copy_ended_epoch: u64,
 }
 
 struct SessionSummary {
@@ -112,6 +118,23 @@ struct Snapshot {
     zoomed: bool,
     /// Neighbour block IDs in order: [Left, Down, Up, Right].
     neighbours: [Option<String>; 4],
+    yanked_texts: Vec<String>,
+}
+
+struct CopyModeState {
+    session: String,
+    block: String,
+    epoch: u64,
+    revision: u64,
+    count_buf: String,
+    pending_g: bool,
+}
+
+struct SearchState {
+    session: String,
+    block: String,
+    query: String,
+    editing: bool,
 }
 
 enum CloseConfirm {
@@ -130,6 +153,10 @@ struct TuiState {
     prefix_active: bool,
     session_picker: Option<ListState>,
     confirm_close: Option<CloseConfirm>,
+    copy_mode: Option<CopyModeState>,
+    next_copy_epoch: u64,
+    search: Option<SearchState>,
+    copy_notice: Option<String>,
     last_sizes: HashMap<String, (u16, u16)>,
     last_rects: Vec<(String, Rect)>,
     should_quit: bool,
@@ -141,6 +168,10 @@ impl TuiState {
             prefix_active: false,
             session_picker: None,
             confirm_close: None,
+            copy_mode: None,
+            next_copy_epoch: 1,
+            search: None,
+            copy_notice: None,
             last_sizes: HashMap::new(),
             last_rects: Vec::new(),
             should_quit: false,
@@ -191,6 +222,20 @@ fn run_loop(
         let term_size = terminal.size()?;
         let area = Rect::new(0, 0, term_size.width, term_size.height);
         let snap = capture_snapshot(host, area);
+
+        for yanked in &snap.yanked_texts {
+            copy_to_clipboard_osc52(yanked);
+            state.copy_notice = Some(format!("Copied {} chars", yanked.chars().count()));
+        }
+        if let Some(cm) = &state.copy_mode
+            && snap
+                .panes
+                .iter()
+                .find(|p| p.block_id == cm.block)
+                .is_some_and(|p| p.copy_ended_epoch >= cm.epoch)
+        {
+            state.copy_mode = None;
+        }
 
         sync_pane_sizes(host, &snap.panes, &mut state.last_sizes);
         state.last_rects = snap
@@ -292,6 +337,7 @@ fn capture_snapshot(host: &HostConnection, area: Rect) -> Snapshot {
     let mut focused_block = None;
     let mut zoomed = false;
     let mut neighbours = [None, None, None, None];
+    let mut yanked_texts = Vec::new();
 
     if let Some(window) = model.window() {
         focused_block = window.focused_block_id.clone();
@@ -304,10 +350,21 @@ fn capture_snapshot(host: &HostConnection, area: Rect) -> Snapshot {
             if focused_block.is_none() && is_focused {
                 focused_block = Some(placement.block.clone());
             }
-            let frame = model.terminals.get(&placement.block).and_then(|conn| {
-                let term = conn.model.lock().expect("terminal model");
-                term.frame.clone()
-            });
+            let (frame, restore_generation, copy_ended_epoch) = model
+                .terminals
+                .get(&placement.block)
+                .map(|conn| {
+                    let mut term = conn.model.lock().expect("terminal model");
+                    if let Some(yank) = term.copy_yank.take() {
+                        yanked_texts.push(yank.text);
+                    }
+                    (
+                        term.frame.clone(),
+                        term.restore_generation,
+                        term.copy_ended_epoch,
+                    )
+                })
+                .unwrap_or((None, 0, 0));
             let inner = if multi && rect.width >= 3 && rect.height >= 3 {
                 Rect::new(rect.x + 1, rect.y + 1, rect.width - 2, rect.height - 2)
             } else {
@@ -318,6 +375,8 @@ fn capture_snapshot(host: &HostConnection, area: Rect) -> Snapshot {
                 rect: if multi { rect } else { inner },
                 focused: is_focused,
                 frame,
+                restore_generation,
+                copy_ended_epoch,
             });
         }
         if focused_block.is_none() {
@@ -349,6 +408,7 @@ fn capture_snapshot(host: &HostConnection, area: Rect) -> Snapshot {
         focused_block,
         zoomed,
         neighbours,
+        yanked_texts,
     }
 }
 
@@ -396,7 +456,7 @@ fn sync_pane_sizes(
             let _ = host.commands.send(HostCommand::Terminal {
                 session: session.clone(),
                 block: pane.block_id.clone(),
-                command: Command::Resize(size.0, size.1, 0, 0),
+                command: Command::Resize(size.0, size.1, size.0.saturating_mul(8), size.1.saturating_mul(16)),
             });
         }
     }
@@ -485,6 +545,12 @@ fn render_vt_frame(
         let Some(row_cells) = frame.cells.get(r as usize) else {
             continue;
         };
+        let sel_range = frame.selection_rows.get(r as usize).copied().flatten();
+        let search_matches = frame
+            .search
+            .as_ref()
+            .map(|s| s.on_row(r as usize))
+            .unwrap_or(&[]);
         let y = area.y + r;
         for c in 0..cols {
             let Some(cell) = row_cells.get(c as usize) else {
@@ -503,16 +569,36 @@ fn render_vt_frame(
                 cell.text.as_str()
             };
             buf_cell.set_symbol(symbol);
-            buf_cell.set_style(cell_style(cell, default_fg, default_bg));
+
+            let mut style = cell_style(cell, default_fg, default_bg);
+            let col_idx = c as usize;
+            if let Some((start, end)) = sel_range
+                && col_idx >= start
+                && col_idx <= end
+            {
+                style = style.fg(Color::Black).bg(Color::LightBlue);
+            } else if let Some((_, _, selected)) = search_matches
+                .iter()
+                .find(|&&(start, end, _)| col_idx >= start && col_idx <= end)
+            {
+                style = if *selected {
+                    style.fg(Color::Black).bg(Color::Yellow)
+                } else {
+                    style.fg(Color::Black).bg(Color::DarkGray)
+                };
+            }
+            buf_cell.set_style(style);
         }
     }
 
-    if show_cursor
-        && let Some((cx, cy)) = frame.cursor
-        && cx < area.width
-        && cy < area.height
-    {
-        f.set_cursor_position((area.x + cx, area.y + cy));
+    if show_cursor {
+        let cursor = frame.copy.map(|c| c.cursor).or(frame.cursor);
+        if let Some((cx, cy)) = cursor
+            && cx < area.width
+            && cy < area.height
+        {
+            f.set_cursor_position((area.x + cx, area.y + cy));
+        }
     }
 }
 
@@ -561,6 +647,45 @@ fn render_status_bar(
     state: &TuiState,
     area: Rect,
 ) {
+    if let Some(search) = &state.search {
+        let stats = snap
+            .panes
+            .iter()
+            .find(|p| p.block_id == search.block)
+            .and_then(|p| p.frame.as_ref())
+            .and_then(|frame| frame.search.as_ref())
+            .map(|res| {
+                if res.total == 0 {
+                    " [0/0]".to_string()
+                } else if let Some(idx) = res.index {
+                    format!(" [{}/{}]", idx + 1, res.total)
+                } else {
+                    format!(" [{}]", res.total)
+                }
+            })
+            .unwrap_or_default();
+        let hint = if search.editing {
+            "  (Enter: lock  Esc: clear)"
+        } else {
+            "  (n/N: next/prev  /: edit  Esc: clear)"
+        };
+        let line = Line::from(vec![
+            Span::styled(
+                " SEARCH ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!(" /{}", search.query)),
+            Span::styled(stats, Style::default().fg(Color::Cyan)),
+            Span::styled(hint, Style::default().fg(Color::DarkGray)),
+        ]);
+        let bar = Paragraph::new(line).style(Style::default().bg(Color::Black));
+        f.render_widget(bar, area);
+        return;
+    }
+
     let mut spans = Vec::new();
     if state.prefix_active {
         spans.push(Span::styled(
@@ -568,6 +693,27 @@ fn render_status_bar(
             Style::default()
                 .fg(Color::Black)
                 .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else if let Some(cm) = &state.copy_mode {
+        let unit_label = snap
+            .panes
+            .iter()
+            .find(|p| p.block_id == cm.block)
+            .and_then(|p| p.frame.as_ref())
+            .and_then(|fr| fr.copy)
+            .and_then(|c| c.unit)
+            .map(|u| match u {
+                CopyUnit::Char => " VISUAL ",
+                CopyUnit::Line => " V-LINE ",
+                CopyUnit::Block => " V-BLOCK ",
+            })
+            .unwrap_or(" COPY ");
+        spans.push(Span::styled(
+            unit_label,
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Magenta)
                 .add_modifier(Modifier::BOLD),
         ));
     } else if snap.connected {
@@ -614,9 +760,11 @@ fn render_status_bar(
     }
 
     let right_text = if state.prefix_active {
-        "%:split-h  \":split-v  t:tab  x:close  z:zoom  1-9:tab  hjkl:pane  s:sess  q:quit"
-    } else if let Some(notice) = &snap.notice {
-        notice.as_str()
+        "%:split  \":vsplit  [:copy  /:search  t:tab  x:close  z:zoom  q:quit"
+    } else if state.copy_mode.is_some() {
+        "hjkl/wb0$:move  v/V/C-v:sel  y:yank  /:search  n/N:match  q/Esc:exit"
+    } else if let Some(notice) = state.copy_notice.as_deref().or(snap.notice.as_deref()) {
+        notice
     } else {
         endpoint
     };
@@ -768,12 +916,65 @@ fn handle_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key:
         return;
     }
 
+    if state.search.as_ref().is_some_and(|s| s.editing) {
+        handle_search_edit_key(host, state, key);
+        return;
+    }
+
+    if state.copy_mode.is_some() {
+        handle_copy_mode_key(host, snap, state, key);
+        return;
+    }
+
+    if let Some(search) = &state.search {
+        match key.code {
+            KeyCode::Esc => {
+                let _ = host.commands.send(HostCommand::Terminal {
+                    session: search.session.clone(),
+                    block: search.block.clone(),
+                    command: Command::Search(String::new()),
+                });
+                state.search = None;
+                return;
+            }
+            KeyCode::Char('n') => {
+                let _ = host.commands.send(HostCommand::Terminal {
+                    session: search.session.clone(),
+                    block: search.block.clone(),
+                    command: Command::SearchStep(true),
+                });
+                return;
+            }
+            KeyCode::Char('N') => {
+                let _ = host.commands.send(HostCommand::Terminal {
+                    session: search.session.clone(),
+                    block: search.block.clone(),
+                    command: Command::SearchStep(false),
+                });
+                return;
+            }
+            KeyCode::Char('/') => {
+                if let Some(s) = &mut state.search {
+                    s.editing = true;
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    state.copy_notice = None;
+
     if state.prefix_active {
         state.prefix_active = false;
         match key.code {
             KeyCode::Char('q') => {
                 state.should_quit = true;
             }
+            KeyCode::Char('[') => enter_copy_mode(host, snap, state),
+            KeyCode::Char('/') => enter_search(host, snap, state, true),
+            KeyCode::PageUp => scroll_focused(host, snap, -12),
+            KeyCode::PageDown => scroll_focused(host, snap, 12),
             KeyCode::Char('s') => {
                 let mut list = ListState::default();
                 let current_idx = snap
@@ -1055,27 +1256,49 @@ fn handle_mouse(host: &HostConnection, snap: &Snapshot, state: &TuiState, mouse:
             });
         }
         MouseEventKind::ScrollUp => {
-            let _ = host.commands.send(HostCommand::Terminal {
-                session: session.clone(),
-                block: block_id,
-                command: Command::Wheel(json!({
+            let mouse_tracking = snap
+                .panes
+                .iter()
+                .find(|p| p.block_id == block_id)
+                .and_then(|p| p.frame.as_ref())
+                .is_some_and(|f| f.mouse_tracking);
+            let command = if mouse_tracking {
+                Command::Wheel(json!({
                     "x": rel_x,
                     "y": rel_y,
                     "delta_x": 0,
                     "delta_y": -3,
-                })),
-            });
-        }
-        MouseEventKind::ScrollDown => {
+                }))
+            } else {
+                Command::Scroll(-3)
+            };
             let _ = host.commands.send(HostCommand::Terminal {
                 session: session.clone(),
                 block: block_id,
-                command: Command::Wheel(json!({
+                command,
+            });
+        }
+        MouseEventKind::ScrollDown => {
+            let mouse_tracking = snap
+                .panes
+                .iter()
+                .find(|p| p.block_id == block_id)
+                .and_then(|p| p.frame.as_ref())
+                .is_some_and(|f| f.mouse_tracking);
+            let command = if mouse_tracking {
+                Command::Wheel(json!({
                     "x": rel_x,
                     "y": rel_y,
                     "delta_x": 0,
                     "delta_y": 3,
-                })),
+                }))
+            } else {
+                Command::Scroll(3)
+            };
+            let _ = host.commands.send(HostCommand::Terminal {
+                session: session.clone(),
+                block: block_id,
+                command,
             });
         }
         _ => {}
@@ -1148,7 +1371,16 @@ fn char_key_name(c: char) -> Option<String> {
     let lower = c.to_ascii_lowercase();
     Some(match lower {
         'a'..='z' => format!("key_{lower}"),
-        '0'..='9' => format!("digit_{lower}"),
+        '0' | ')' => "digit_0".into(),
+        '1' | '!' => "digit_1".into(),
+        '2' | '@' => "digit_2".into(),
+        '3' | '#' => "digit_3".into(),
+        '4' | '$' => "digit_4".into(),
+        '5' | '%' => "digit_5".into(),
+        '6' | '^' => "digit_6".into(),
+        '7' | '&' => "digit_7".into(),
+        '8' | '*' => "digit_8".into(),
+        '9' | '(' => "digit_9".into(),
         '-' | '_' => "minus".into(),
         '=' | '+' => "equal".into(),
         '[' | '{' => "bracket_left".into(),
@@ -1176,4 +1408,542 @@ fn mods_string(mods: KeyModifiers) -> String {
     .filter_map(|(on, name)| on.then_some(name))
     .collect::<Vec<_>>()
     .join("+")
+}
+
+fn copy_to_clipboard_osc52(text: &str) {
+    let encoded = BASE64.encode(text.as_bytes());
+    let mut stdout = io::stdout();
+    let _ = write!(stdout, "\x1b]52;c;{encoded}\x07");
+    let _ = stdout.flush();
+}
+
+fn scroll_focused(host: &HostConnection, snap: &Snapshot, delta: isize) {
+    let (Some(session), Some(block)) = (&snap.session_id, &snap.focused_block) else {
+        return;
+    };
+    let _ = host.commands.send(HostCommand::Terminal {
+        session: session.clone(),
+        block: block.clone(),
+        command: Command::Scroll(delta),
+    });
+}
+
+fn enter_search(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, editing: bool) {
+    let (Some(session), Some(block)) = (&snap.session_id, &snap.focused_block) else {
+        return;
+    };
+    if let Some(prev) = &state.search
+        && (prev.session != *session || prev.block != *block)
+    {
+        let _ = host.commands.send(HostCommand::Terminal {
+            session: prev.session.clone(),
+            block: prev.block.clone(),
+            command: Command::Search(String::new()),
+        });
+    }
+    state.search = Some(SearchState {
+        session: session.clone(),
+        block: block.clone(),
+        query: String::new(),
+        editing,
+    });
+}
+
+fn handle_search_edit_key(host: &HostConnection, state: &mut TuiState, key: KeyEvent) {
+    let Some(search) = &mut state.search else {
+        return;
+    };
+    match key.code {
+        KeyCode::Esc => {
+            let _ = host.commands.send(HostCommand::Terminal {
+                session: search.session.clone(),
+                block: search.block.clone(),
+                command: Command::Search(String::new()),
+            });
+            state.search = None;
+        }
+        KeyCode::Enter => {
+            search.editing = false;
+            if state.copy_mode.is_some() {
+                let session = search.session.clone();
+                let block = search.block.clone();
+                let _ = host.commands.send(HostCommand::Terminal {
+                    session,
+                    block,
+                    command: Command::SearchStep(false),
+                });
+            }
+        }
+        KeyCode::Backspace => {
+            search.query.pop();
+            let _ = host.commands.send(HostCommand::Terminal {
+                session: search.session.clone(),
+                block: search.block.clone(),
+                command: Command::Search(search.query.clone()),
+            });
+        }
+        KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+            search.query.push(c);
+            let _ = host.commands.send(HostCommand::Terminal {
+                session: search.session.clone(),
+                block: search.block.clone(),
+                command: Command::Search(search.query.clone()),
+            });
+        }
+        _ => {}
+    }
+}
+
+fn enter_copy_mode(host: &HostConnection, snap: &Snapshot, state: &mut TuiState) {
+    let (Some(session), Some(block)) = (&snap.session_id, &snap.focused_block) else {
+        return;
+    };
+    let Some(pane) = snap.panes.iter().find(|p| p.block_id == *block) else {
+        return;
+    };
+    let epoch = state.next_copy_epoch;
+    state.next_copy_epoch += 1;
+    let cm = CopyModeState {
+        session: session.clone(),
+        block: block.clone(),
+        epoch,
+        revision: 1,
+        count_buf: String::new(),
+        pending_g: false,
+    };
+    let multi = snap.panes.len() > 1;
+    let rows = pane_content_rect(pane, multi).height.max(1);
+    let _ = host.commands.send(HostCommand::Terminal {
+        session: cm.session.clone(),
+        block: cm.block.clone(),
+        command: Command::CopyMode(CopyModeInput {
+            generation: pane.restore_generation,
+            epoch: cm.epoch,
+            revision: cm.revision,
+            visible_rows: Some(rows),
+            op: CopyModeOp::Begin,
+        }),
+    });
+    state.copy_mode = Some(cm);
+}
+
+fn send_copy_op(host: &HostConnection, snap: &Snapshot, cm: &mut CopyModeState, op: CopyModeOp) {
+    let Some(pane) = snap.panes.iter().find(|p| p.block_id == cm.block) else {
+        return;
+    };
+    cm.revision += 1;
+    let multi = snap.panes.len() > 1;
+    let rows = pane_content_rect(pane, multi).height.max(1);
+    let _ = host.commands.send(HostCommand::Terminal {
+        session: cm.session.clone(),
+        block: cm.block.clone(),
+        command: Command::CopyMode(CopyModeInput {
+            generation: pane.restore_generation,
+            epoch: cm.epoch,
+            revision: cm.revision,
+            visible_rows: Some(rows),
+            op,
+        }),
+    });
+}
+
+fn handle_copy_mode_key(
+    host: &HostConnection,
+    snap: &Snapshot,
+    state: &mut TuiState,
+    key: KeyEvent,
+) {
+    let Some(mut cm) = state.copy_mode.take() else {
+        return;
+    };
+    let take_count = |cm: &mut CopyModeState| -> u32 {
+        if cm.count_buf.is_empty() {
+            1
+        } else {
+            let c = cm.count_buf.parse::<u32>().unwrap_or(1).max(1);
+            cm.count_buf.clear();
+            c
+        }
+    };
+
+    if cm.pending_g {
+        cm.pending_g = false;
+        if key.code == KeyCode::Char('g') {
+            let op = if cm.count_buf.is_empty() {
+                CopyModeOp::Move {
+                    motion: CopyMotion::Top,
+                    count: 1,
+                }
+            } else {
+                let line = cm.count_buf.parse::<usize>().unwrap_or(1).max(1);
+                cm.count_buf.clear();
+                CopyModeOp::Move {
+                    motion: CopyMotion::LineNumber(line),
+                    count: 1,
+                }
+            };
+            send_copy_op(host, snap, &mut cm, op);
+            state.copy_mode = Some(cm);
+            return;
+        }
+    }
+
+    match key.code {
+        KeyCode::Char('q') => {
+            send_copy_op(host, snap, &mut cm, CopyModeOp::End);
+            return;
+        }
+        KeyCode::Esc => {
+            let has_sel = snap
+                .panes
+                .iter()
+                .find(|p| p.block_id == cm.block)
+                .and_then(|p| p.frame.as_ref())
+                .and_then(|f| f.copy)
+                .is_some_and(|c| c.unit.is_some());
+            if has_sel {
+                send_copy_op(host, snap, &mut cm, CopyModeOp::ClearSelection);
+                state.copy_mode = Some(cm);
+            } else {
+                send_copy_op(host, snap, &mut cm, CopyModeOp::End);
+            }
+            return;
+        }
+        KeyCode::Char('g') => {
+            cm.pending_g = true;
+        }
+        KeyCode::Char('G') => {
+            let op = if cm.count_buf.is_empty() {
+                CopyModeOp::Move {
+                    motion: CopyMotion::Bottom,
+                    count: 1,
+                }
+            } else {
+                let line = cm.count_buf.parse::<usize>().unwrap_or(1).max(1);
+                cm.count_buf.clear();
+                CopyModeOp::Move {
+                    motion: CopyMotion::LineNumber(line),
+                    count: 1,
+                }
+            };
+            send_copy_op(host, snap, &mut cm, op);
+        }
+        KeyCode::Char(d @ '1'..='9') => {
+            if cm.count_buf.len() < 4 {
+                cm.count_buf.push(d);
+            }
+        }
+        KeyCode::Char('0') if !cm.count_buf.is_empty() => {
+            if cm.count_buf.len() < 4 {
+                cm.count_buf.push('0');
+            }
+        }
+        KeyCode::Char('0') => {
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::LineStart,
+                    count: 1,
+                },
+            );
+        }
+        KeyCode::Char('^') => {
+            cm.count_buf.clear();
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::FirstNonBlank,
+                    count: 1,
+                },
+            );
+        }
+        KeyCode::Char('$') => {
+            cm.count_buf.clear();
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::LineEnd,
+                    count: 1,
+                },
+            );
+        }
+        KeyCode::Char('h') | KeyCode::Left => {
+            let count = take_count(&mut cm);
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::Left,
+                    count,
+                },
+            );
+        }
+        KeyCode::Char('j') | KeyCode::Down => {
+            let count = take_count(&mut cm);
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::Down,
+                    count,
+                },
+            );
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            let count = take_count(&mut cm);
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::Up,
+                    count,
+                },
+            );
+        }
+        KeyCode::Char('l') | KeyCode::Right => {
+            let count = take_count(&mut cm);
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::Right,
+                    count,
+                },
+            );
+        }
+        KeyCode::Char('w') => {
+            let count = take_count(&mut cm);
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::WordForward,
+                    count,
+                },
+            );
+        }
+        KeyCode::Char('b') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            let count = take_count(&mut cm);
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::WordBackward,
+                    count,
+                },
+            );
+        }
+        KeyCode::Char('e') => {
+            let count = take_count(&mut cm);
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::WordEnd,
+                    count,
+                },
+            );
+        }
+        KeyCode::Char('W') => {
+            let count = take_count(&mut cm);
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::BigWordForward,
+                    count,
+                },
+            );
+        }
+        KeyCode::Char('B') => {
+            let count = take_count(&mut cm);
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::BigWordBackward,
+                    count,
+                },
+            );
+        }
+        KeyCode::Char('E') => {
+            let count = take_count(&mut cm);
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::BigWordEnd,
+                    count,
+                },
+            );
+        }
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            let count = take_count(&mut cm);
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::HalfPageUp,
+                    count,
+                },
+            );
+        }
+        KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            let count = take_count(&mut cm);
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::HalfPageDown,
+                    count,
+                },
+            );
+        }
+        KeyCode::PageUp | KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) || key.code == KeyCode::PageUp => {
+            let count = take_count(&mut cm);
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::PageUp,
+                    count,
+                },
+            );
+        }
+        KeyCode::PageDown | KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) || key.code == KeyCode::PageDown => {
+            let count = take_count(&mut cm);
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::PageDown,
+                    count,
+                },
+            );
+        }
+        KeyCode::Char('H') => {
+            cm.count_buf.clear();
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::ViewportTop,
+                    count: 1,
+                },
+            );
+        }
+        KeyCode::Char('M') => {
+            cm.count_buf.clear();
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::ViewportMiddle,
+                    count: 1,
+                },
+            );
+        }
+        KeyCode::Char('L') => {
+            cm.count_buf.clear();
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::ViewportBottom,
+                    count: 1,
+                },
+            );
+        }
+        KeyCode::Char('v') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            cm.count_buf.clear();
+            send_copy_op(host, snap, &mut cm, CopyModeOp::Select(CopyUnit::Block));
+        }
+        KeyCode::Char('v') => {
+            cm.count_buf.clear();
+            send_copy_op(host, snap, &mut cm, CopyModeOp::Select(CopyUnit::Char));
+        }
+        KeyCode::Char('V') => {
+            cm.count_buf.clear();
+            send_copy_op(host, snap, &mut cm, CopyModeOp::Select(CopyUnit::Line));
+        }
+        KeyCode::Char('o') => {
+            cm.count_buf.clear();
+            send_copy_op(host, snap, &mut cm, CopyModeOp::SwapEnds);
+        }
+        KeyCode::Char('y') | KeyCode::Enter => {
+            let has_sel = snap
+                .panes
+                .iter()
+                .find(|p| p.block_id == cm.block)
+                .and_then(|p| p.frame.as_ref())
+                .and_then(|f| f.copy)
+                .is_some_and(|c| c.unit.is_some());
+            if has_sel {
+                cm.count_buf.clear();
+                send_copy_op(host, snap, &mut cm, CopyModeOp::Yank);
+            } else {
+                let count = take_count(&mut cm);
+                send_copy_op(host, snap, &mut cm, CopyModeOp::YankLine { count });
+            }
+            send_copy_op(host, snap, &mut cm, CopyModeOp::End);
+            return;
+        }
+        KeyCode::Char('Y') => {
+            let count = take_count(&mut cm);
+            send_copy_op(host, snap, &mut cm, CopyModeOp::YankLine { count });
+            send_copy_op(host, snap, &mut cm, CopyModeOp::End);
+            return;
+        }
+        KeyCode::Char('/') => {
+            state.copy_mode = Some(cm);
+            enter_search(host, snap, state, true);
+            return;
+        }
+        KeyCode::Char('n') => {
+            if state.search.is_some() {
+                let _ = host.commands.send(HostCommand::Terminal {
+                    session: cm.session.clone(),
+                    block: cm.block.clone(),
+                    command: Command::SearchStep(true),
+                });
+                send_copy_op(host, snap, &mut cm, CopyModeOp::ToMatch);
+            }
+        }
+        KeyCode::Char('N') => {
+            if state.search.is_some() {
+                let _ = host.commands.send(HostCommand::Terminal {
+                    session: cm.session.clone(),
+                    block: cm.block.clone(),
+                    command: Command::SearchStep(false),
+                });
+                send_copy_op(host, snap, &mut cm, CopyModeOp::ToMatch);
+            }
+        }
+        _ => {}
+    }
+
+    state.copy_mode = Some(cm);
 }
