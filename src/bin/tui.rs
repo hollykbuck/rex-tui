@@ -1449,17 +1449,27 @@ fn render_vt_frame(
             let Some(cell) = row_cells.get(c as usize) else {
                 continue;
             };
-            if cell.spacer_tail {
-                continue;
-            }
             let x = area.x + c;
             let Some(buf_cell) = buf.cell_mut((x, y)) else {
                 continue;
             };
-            let symbol = if cell.text.is_empty() {
+            if cell.spacer_tail {
+                buf_cell.set_symbol("");
+                continue;
+            }
+            let raw_symbol = if cell.text.is_empty() {
                 " "
             } else {
                 cell.text.as_str()
+            };
+            let has_tail_in_area =
+                c + 1 < cols && row_cells.get(c as usize + 1).is_some_and(|n| n.spacer_tail);
+            let max_width = if has_tail_in_area { 2 } else { 1 };
+            let actual_width = Span::raw(raw_symbol).width();
+            let symbol = if actual_width > max_width {
+                if has_tail_in_area { "  " } else { " " }
+            } else {
+                raw_symbol
             };
             buf_cell.set_symbol(symbol);
 
@@ -1540,14 +1550,28 @@ fn format_status_endpoint(endpoint: &str) -> String {
     if endpoint.starts_with("unix://") {
         return "local (unix)".into();
     }
-    let char_count = endpoint.chars().count();
-    if char_count > 36 {
-        let mut s: String = endpoint.chars().take(35).collect();
-        s.push('…');
-        s
-    } else {
-        endpoint.to_string()
+    truncate_display_width(endpoint, 36)
+}
+
+fn truncate_display_width(text: &str, max_width: usize) -> String {
+    if Span::raw(text).width() <= max_width {
+        return text.to_string();
     }
+    let mut out = String::new();
+    let mut used = 0usize;
+    let limit = max_width.saturating_sub(1);
+    let mut buf = [0u8; 4];
+    for ch in text.chars() {
+        let s: &str = ch.encode_utf8(&mut buf);
+        let w = Span::raw(s).width();
+        if used + w > limit {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
 }
 
 fn render_status_bar(
