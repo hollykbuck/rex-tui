@@ -1139,7 +1139,8 @@ fn handle_prefix_key(
             list.select(current_idx);
             state.session_picker = Some(list);
         }
-        KeyCode::Char('c') => {
+        KeyCode::Char('c') | KeyCode::Char('t') => new_tab(host, snap),
+        KeyCode::Char('C') => {
             let _ = host.commands.send(HostCommand::CreateSession {
                 label: None,
                 shell: None,
@@ -1147,7 +1148,6 @@ fn handle_prefix_key(
         }
         KeyCode::Char('%') => split_pane(host, snap, "horizontal"),
         KeyCode::Char('"') => split_pane(host, snap, "vertical"),
-        KeyCode::Char('t') => new_tab(host, snap),
         KeyCode::Char('z') => toggle_zoom(host, snap),
         KeyCode::Char('x') => {
             if let (Some(session), Some(block)) = (&snap.session_id, &snap.focused_block) {
