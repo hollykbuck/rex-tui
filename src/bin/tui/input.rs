@@ -178,14 +178,24 @@ fn handle_tab_menu_key(
             KeyCode::Enter => {
                 let trimmed = buf.trim().to_string();
                 if !trimmed.is_empty() {
-                    let _ = host.commands.send(HostCommand::Request {
-                        method: "session.set_window_label".into(),
-                        payload: json!({
-                            "session_id": menu.session,
-                            "window_id": menu.window,
-                            "label": trimmed,
-                        }),
-                    });
+                    if let Some(window) = &menu.window {
+                        let _ = host.commands.send(HostCommand::Request {
+                            method: "session.set_window_label".into(),
+                            payload: json!({
+                                "session_id": menu.session,
+                                "window_id": window,
+                                "label": trimmed,
+                            }),
+                        });
+                    } else {
+                        let _ = host.commands.send(HostCommand::Request {
+                            method: "session.set_label".into(),
+                            payload: json!({
+                                "session_id": menu.session,
+                                "label": trimmed,
+                            }),
+                        });
+                    }
                 }
             }
             KeyCode::Backspace => {
@@ -203,14 +213,15 @@ fn handle_tab_menu_key(
         return;
     }
 
+    let item_count = if menu.window.is_some() { 4 } else { 5 };
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') => {}
         KeyCode::Up | KeyCode::Char('k') => {
-            move_list_selection(&mut menu.list, 4, -1);
+            move_list_selection(&mut menu.list, item_count, -1);
             state.tab_menu = Some(menu);
         }
         KeyCode::Down | KeyCode::Char('j') => {
-            move_list_selection(&mut menu.list, 4, 1);
+            move_list_selection(&mut menu.list, item_count, 1);
             state.tab_menu = Some(menu);
         }
         KeyCode::Enter => {
@@ -1252,6 +1263,9 @@ fn send_close(host: &HostConnection, confirm: CloseConfirm) {
             HumanClose::Tab,
             json!({"session_id": session, "window_id": window}),
         ),
+        CloseConfirm::Session { session, .. } => {
+            (HumanClose::Session, json!({"session_id": session}))
+        }
     };
     let _ = host.commands.send(HostCommand::Close {
         kind,
@@ -1396,7 +1410,7 @@ pub(crate) fn handle_mouse(
                 open_tab_menu(
                     state,
                     hit.session,
-                    hit.window,
+                    Some(hit.window),
                     hit.label,
                     mouse.column,
                     mouse.row,
@@ -1424,15 +1438,41 @@ pub(crate) fn handle_mouse(
                 if idx < state.last_sidebar_rows.len() {
                     state.sidebar_list.select(Some(idx));
                     if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right)) {
-                        if let Some(row) = state.last_sidebar_rows.get(idx).cloned()
-                            && let SidebarAction::SelectTab { session, window } = row.action
-                        {
-                            let label = row
-                                .label
-                                .trim()
-                                .split_once(':')
-                                .map_or_else(|| row.label.trim().to_string(), |(_, r)| r.to_string());
-                            open_tab_menu(state, session, window, label, mouse.column, mouse.row);
+                        if let Some(row) = state.last_sidebar_rows.get(idx).cloned() {
+                            match row.action {
+                                SidebarAction::SelectTab { session, window } => {
+                                    let label = row
+                                        .label
+                                        .trim()
+                                        .split_once(':')
+                                        .map_or_else(|| row.label.trim().to_string(), |(_, r)| r.to_string());
+                                    open_tab_menu(
+                                        state,
+                                        session,
+                                        Some(window),
+                                        label,
+                                        mouse.column,
+                                        mouse.row,
+                                    );
+                                }
+                                SidebarAction::SelectSession(session) => {
+                                    let label = row
+                                        .label
+                                        .trim()
+                                        .trim_start_matches(['▸', '▾'])
+                                        .trim()
+                                        .to_string();
+                                    open_tab_menu(
+                                        state,
+                                        session,
+                                        None,
+                                        label,
+                                        mouse.column,
+                                        mouse.row,
+                                    );
+                                }
+                                SidebarAction::SwitchHost(_) => {}
+                            }
                         }
                     } else {
                         activate_sidebar_row(host, snap, state, idx);

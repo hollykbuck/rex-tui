@@ -272,6 +272,10 @@ pub(crate) enum CloseConfirm {
         window: String,
         label: String,
     },
+    Session {
+        session: String,
+        label: String,
+    },
 }
 
 pub(crate) struct HostEditState {
@@ -395,7 +399,7 @@ pub(crate) struct TabHit {
 
 pub(crate) struct TabMenuState {
     pub(crate) session: String,
-    pub(crate) window: String,
+    pub(crate) window: Option<String>,
     pub(crate) label: String,
     pub(crate) anchor_x: u16,
     pub(crate) anchor_y: u16,

@@ -213,20 +213,35 @@ pub(crate) fn render_tab_menu(
         return;
     }
 
-    let items = vec![
-        ListItem::new("  Switch to Tab"),
-        ListItem::new("  Rename Tab"),
-        ListItem::new("  New Tab"),
-        ListItem::new("  Close Tab"),
-    ];
+    let items = if menu.window.is_some() {
+        vec![
+            ListItem::new("  Switch to Tab"),
+            ListItem::new("  Rename Tab"),
+            ListItem::new("  New Tab"),
+            ListItem::new("  Close Tab"),
+        ]
+    } else {
+        vec![
+            ListItem::new("  Select Session"),
+            ListItem::new("  New Tab"),
+            ListItem::new("  Rename Session"),
+            ListItem::new("  Expand / Collapse"),
+            ListItem::new("  Kill Session"),
+        ]
+    };
     let width = 24u16.min(area.width);
     let height = (items.len() as u16 + 2).min(area.height);
     let x = menu.anchor_x.min(area.right().saturating_sub(width));
-    let y = menu
-        .anchor_y
-        .saturating_sub(height)
-        .max(area.y)
-        .min(area.bottom().saturating_sub(height));
+    let y = if menu.window.is_some() {
+        menu.anchor_y
+            .saturating_sub(height)
+            .max(area.y)
+            .min(area.bottom().saturating_sub(height))
+    } else {
+        menu.anchor_y
+            .max(area.y)
+            .min(area.bottom().saturating_sub(height))
+    };
     let popup = Rect::new(x, y, width, height);
     menu.popup = popup;
     f.render_widget(Clear, popup);
@@ -418,27 +433,69 @@ pub(crate) fn execute_tab_menu_action(
     menu: TabMenuState,
     idx: usize,
 ) {
+    if let Some(window) = menu.window.clone() {
+        match idx {
+            0 => {
+                let _ = host.commands.send(HostCommand::Request {
+                    method: "session.focus_window".into(),
+                    payload: json!({"session_id": menu.session, "window_id": window}),
+                });
+            }
+            1 => {
+                let label = menu.label.clone();
+                state.tab_menu = Some(TabMenuState {
+                    renaming: Some(label),
+                    ..menu
+                });
+            }
+            2 => {
+                new_tab(host, snap);
+            }
+            3 => {
+                state.confirm_close = Some(CloseConfirm::Tab {
+                    session: menu.session,
+                    window,
+                    label: menu.label,
+                });
+            }
+            _ => {}
+        }
+        return;
+    }
+
     match idx {
         0 => {
-            let _ = host.commands.send(HostCommand::Request {
-                method: "session.focus_window".into(),
-                payload: json!({"session_id": menu.session, "window_id": menu.window}),
-            });
+            state.collapsed_sessions.remove(&menu.session);
+            let _ = host.commands.send(HostCommand::Select(menu.session.clone()));
+            state
+                .settings
+                .sessions
+                .insert(canonical_endpoint(&state.current_endpoint), menu.session);
+            state.save_settings();
         }
         1 => {
+            state.collapsed_sessions.remove(&menu.session);
+            let _ = host.commands.send(HostCommand::Select(menu.session.clone()));
+            let _ = host.commands.send(HostCommand::Request {
+                method: "session.new_window".into(),
+                payload: json!({"session_id": menu.session}),
+            });
+        }
+        2 => {
             let label = menu.label.clone();
             state.tab_menu = Some(TabMenuState {
                 renaming: Some(label),
                 ..menu
             });
         }
-        2 => {
-            new_tab(host, snap);
-        }
         3 => {
-            state.confirm_close = Some(CloseConfirm::Tab {
+            if !state.collapsed_sessions.remove(&menu.session) {
+                state.collapsed_sessions.insert(menu.session);
+            }
+        }
+        4 => {
+            state.confirm_close = Some(CloseConfirm::Session {
                 session: menu.session,
-                window: menu.window,
                 label: menu.label,
             });
         }
@@ -449,7 +506,7 @@ pub(crate) fn execute_tab_menu_action(
 pub(crate) fn open_tab_menu(
     state: &mut TuiState,
     session: String,
-    window: String,
+    window: Option<String>,
     label: String,
     x: u16,
     y: u16,
@@ -726,6 +783,7 @@ pub(crate) fn render_close_confirm(
     let prompt = match confirm {
         CloseConfirm::Pane { block, .. } => format!("Close pane {block}?"),
         CloseConfirm::Tab { label, .. } => format!("Close tab \"{label}\"?"),
+        CloseConfirm::Session { label, .. } => format!("Kill session \"{label}\"?"),
     };
     let width = area.width.min((prompt.len() as u16 + 10).max(38)).max(24);
     let popup = centered_rect(area, width, 5);
