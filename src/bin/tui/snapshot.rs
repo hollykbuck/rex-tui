@@ -2,7 +2,7 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use rex_rune::{
     connection::{
-        Command, HostCommand, HostConnection,
+        Command, DEFAULT_TAB_LABEL, HostCommand, HostConnection, HostModel,
         activity::{DesktopNotice, ProgramState, TerminalProgress},
         hosts::SharedHostState,
         server_info::ServerInfo,
@@ -84,7 +84,11 @@ pub(crate) struct Snapshot {
     pub(crate) bells: Vec<(String, String)>,
 }
 
-pub(crate) fn capture_snapshot(host: &HostConnection, body: Rect) -> Snapshot {
+pub(crate) fn capture_snapshot(
+    host: &HostConnection,
+    body: Rect,
+    generated_titles: bool,
+) -> Snapshot {
     let mut model = host.model.lock().expect("host model");
     let notices = std::mem::take(&mut model.notices);
     let bells = std::mem::take(&mut model.bells);
@@ -162,10 +166,7 @@ pub(crate) fn capture_snapshot(host: &HostConnection, body: Rect) -> Snapshot {
                 .enumerate()
                 .filter_map(|(idx, w)| {
                     let id = w.window_id.clone()?;
-                    let label = w
-                        .label
-                        .clone()
-                        .unwrap_or_else(|| format!("tab {}", idx + 1));
+                    let label = tab_display_label(&model, w, idx, generated_titles);
                     let active = active_window_id.as_deref() == Some(id.as_str());
                     let indicator = tab_indicator(w, &model.activity, &model.progress);
                     Some(TabSummary {
@@ -410,4 +411,45 @@ pub(crate) fn tab_indicator(
         | Some(TerminalProgress::Paused(None)) => TabIndicator::Indeterminate,
         None => TabIndicator::None,
     }
+}
+
+fn is_default_tab_label(window: &rexrs::api::session::Window) -> bool {
+    let label = window.label.as_deref().filter(|l| !l.is_empty());
+    let generated_win = label
+        .and_then(|l| l.strip_prefix("Window "))
+        .is_some_and(|suffix| {
+            suffix.len() == 8
+                && window
+                    .window_id
+                    .as_deref()
+                    .is_some_and(|id| id.ends_with(suffix))
+        });
+    generated_win || label.is_none_or(|l| l == DEFAULT_TAB_LABEL)
+}
+
+fn tab_display_label(
+    model: &HostModel,
+    window: &rexrs::api::session::Window,
+    idx: usize,
+    generated: bool,
+) -> String {
+    if !is_default_tab_label(window) {
+        return window.label.clone().unwrap_or_else(|| format!("tab {}", idx + 1));
+    }
+    let focused = window.focused_block_id.as_deref().or_else(|| {
+        window
+            .layers
+            .iter()
+            .flat_map(|l| &l.blocks)
+            .find_map(|b| b.block_id.as_deref())
+    });
+    if let Some(title) = focused.and_then(|b| model.shown_title(b, generated)) {
+        return title.into_owned();
+    }
+    window
+        .label
+        .as_deref()
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("tab {}", idx + 1))
 }

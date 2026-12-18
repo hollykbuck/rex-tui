@@ -284,7 +284,7 @@ fn run_loop(
             || state.search.is_some()
             || state.copy_notice.is_some();
         let (sidebar_rect, pane_area, status_rect) = compute_layout(area, show_bar, state);
-        let snap = capture_snapshot(host, pane_area);
+        let snap = capture_snapshot(host, pane_area, state.settings.generated_titles);
         state.last_sidebar_rect = sidebar_rect;
         state.last_sidebar_rows = if sidebar_rect.is_some() {
             build_sidebar_rows(&snap, state)

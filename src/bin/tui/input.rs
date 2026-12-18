@@ -1560,7 +1560,7 @@ fn crossterm_key_payload(key: KeyEvent) -> Option<serde_json::Value> {
         KeyCode::Char(c) => {
             let name = char_key_name(c)?;
             let plain = !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER);
-            let text = if plain || key.modifiers.contains(KeyModifiers::CONTROL) {
+            let text = if plain {
                 c.to_string()
             } else {
                 String::new()
@@ -2221,4 +2221,27 @@ fn handle_copy_mode_key(
     }
 
     state.copy_mode = Some(cm);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ctrl_char_payload_omits_text() {
+        let ev = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        let p = crossterm_key_payload(ev).expect("payload");
+        assert_eq!(p["key"], "key_d");
+        assert_eq!(p["mods"], "ctrl");
+        assert_eq!(p["text"], "");
+    }
+
+    #[test]
+    fn plain_char_payload_keeps_text() {
+        let ev = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE);
+        let p = crossterm_key_payload(ev).expect("payload");
+        assert_eq!(p["key"], "key_d");
+        assert_eq!(p["mods"], "");
+        assert_eq!(p["text"], "d");
+    }
 }
