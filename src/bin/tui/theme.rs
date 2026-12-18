@@ -7,7 +7,7 @@ use rex_rune::{
     terminal_theme::{BUILTIN_PREFIX, ThemeDirs, builtin as builtin_terminal_theme},
 };
 
-use crate::state::TuiState;
+use crate::state::{SettingId, TuiState};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ThemePickerKind {
@@ -244,11 +244,11 @@ pub(crate) fn revert_theme_picker(
 pub(crate) fn step_theme_setting(
     state: &mut TuiState,
     host: &HostConnection,
-    row_idx: usize,
+    setting_id: SettingId,
     delta: isize,
 ) {
-    match row_idx {
-        11 => {
+    match setting_id {
+        SettingId::ChromeTheme => {
             state.settings.chrome_theme = cycle_chrome_theme(&state.settings.chrome_theme, delta);
             state.theme = TuiTheme::from_chrome(&state.settings.chrome_theme);
             if state.settings.terminal_theme == TerminalThemeChoice::FollowChrome {
@@ -258,7 +258,7 @@ pub(crate) fn step_theme_setting(
             }
             state.save_settings();
         }
-        12 => {
+        SettingId::TerminalTheme => {
             state.settings.terminal_theme =
                 cycle_terminal_theme(&state.settings.terminal_theme, delta);
             state.settings.terminal_theme_chosen = true;

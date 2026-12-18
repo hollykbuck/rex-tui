@@ -33,8 +33,8 @@ use crate::{
     snapshot::{Snapshot, pane_content_rect},
     state::{
         CloseConfirm, CopyModeState, HostEditState, HostEntry, HostSwitcherState, SearchState,
-        ServerPanelState, SettingsModalState, SidebarAction, ToastLevel, TuiHostConfig, TuiState,
-        host_label_from_endpoint, parse_prefix_spec,
+        ServerPanelState, SettingId, SettingsModalState, SettingsSection, SidebarAction,
+        ToastLevel, TuiHostConfig, TuiState, host_label_from_endpoint, parse_prefix_spec,
     },
     theme::{
         ThemePickerKind, apply_theme_picker_entry, filtered_theme_entries, open_theme_picker,
@@ -335,14 +335,33 @@ fn handle_settings_key(host: &HostConnection, state: &mut TuiState, key: KeyEven
         return;
     }
 
-    let row_count = settings_rows(state).len();
+    let section = state
+        .settings_modal
+        .as_ref()
+        .map_or(SettingsSection::General, |m| m.section);
+    let rows = settings_rows(state, section);
+    let row_count = rows.len();
     let Some(modal) = &mut state.settings_modal else {
         return;
     };
-    let selected = modal.list.selected().unwrap_or(0);
+    let selected = modal.list.selected().unwrap_or(0).min(row_count.saturating_sub(1));
+    let setting_id = rows.get(selected).map(|r| r.0);
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') => {
             state.settings_modal = None;
+        }
+        KeyCode::Tab => {
+            modal.section = modal.section.step(1);
+            modal.list.select(Some(0));
+        }
+        KeyCode::BackTab => {
+            modal.section = modal.section.step(-1);
+            modal.list.select(Some(0));
+        }
+        KeyCode::Char(c @ '1'..='4') => {
+            let idx = (c as usize) - ('1' as usize);
+            modal.section = SettingsSection::ALL[idx];
+            modal.list.select(Some(0));
         }
         KeyCode::Up | KeyCode::Char('k') => {
             move_list_selection(&mut modal.list, row_count, -1);
@@ -351,13 +370,17 @@ fn handle_settings_key(host: &HostConnection, state: &mut TuiState, key: KeyEven
             move_list_selection(&mut modal.list, row_count, 1);
         }
         KeyCode::Left | KeyCode::Char('h') => {
-            step_theme_setting(state, host, selected, -1);
+            if let Some(id) = setting_id {
+                step_theme_setting(state, host, id, -1);
+            }
         }
         KeyCode::Right | KeyCode::Char('l') => {
-            step_theme_setting(state, host, selected, 1);
+            if let Some(id) = setting_id {
+                step_theme_setting(state, host, id, 1);
+            }
         }
-        KeyCode::Enter | KeyCode::Char(' ') => match selected {
-            0 => {
+        KeyCode::Enter | KeyCode::Char(' ') => match setting_id {
+            Some(SettingId::PrefixKey) => {
                 let cur = state
                     .tui_config
                     .prefix
@@ -365,7 +388,7 @@ fn handle_settings_key(host: &HostConnection, state: &mut TuiState, key: KeyEven
                     .unwrap_or_else(|| "ctrl+b".into());
                 modal.editing_prefix = Some(cur);
             }
-            1 => {
+            Some(SettingId::MouseCapture) => {
                 state.tui_config.mouse_capture = !state.tui_config.mouse_capture;
                 let mut stdout = io::stdout();
                 if state.tui_config.mouse_capture {
@@ -375,7 +398,7 @@ fn handle_settings_key(host: &HostConnection, state: &mut TuiState, key: KeyEven
                 }
                 state.save_tui_config();
             }
-            2 => {
+            Some(SettingId::ScrollStep) => {
                 state.tui_config.scroll_step = match state.tui_config.scroll_step {
                     6 => 12,
                     12 => 24,
@@ -384,42 +407,42 @@ fn handle_settings_key(host: &HostConnection, state: &mut TuiState, key: KeyEven
                 };
                 state.save_tui_config();
             }
-            3 => {
+            Some(SettingId::StatusBar) => {
                 state.tui_config.show_status_bar = !state.tui_config.show_status_bar;
                 state.save_tui_config();
             }
-            4 => {
+            Some(SettingId::Sidebar) => {
                 state.settings.sidebar_open = !state.settings.sidebar_open;
                 if !state.settings.sidebar_open {
                     state.sidebar_focused = false;
                 }
                 state.save_settings();
             }
-            5 => {
+            Some(SettingId::SyncSharedHosts) => {
                 state.settings.sync_shared_hosts = !state.settings.sync_shared_hosts;
                 if state.settings.sync_shared_hosts {
                     let _ = host.commands.send(HostCommand::WatchSharedHosts);
                 }
                 state.save_settings();
             }
-            6 => {
+            Some(SettingId::LocalRexConfig) => {
                 state.settings.local_rex_config = !state.settings.local_rex_config;
                 state.save_settings();
             }
-            7 => {
+            Some(SettingId::GeneratedTitles) => {
                 state.settings.generated_titles = !state.settings.generated_titles;
                 state.save_settings();
             }
-            8 => {
+            Some(SettingId::AgentSessionNaming) => {
                 state.settings.agent_session_naming = !state.settings.agent_session_naming;
                 state.save_settings();
             }
-            9 => {
+            Some(SettingId::ForceCursorStyle) => {
                 state.settings.terminal.cursor_force = !state.settings.terminal.cursor_force;
                 state.last_cursor_style = None;
                 state.save_settings();
             }
-            10 => {
+            Some(SettingId::CursorStyle) => {
                 state.settings.terminal.cursor_style = match state.settings.terminal.cursor_style {
                     RexCursorStyle::Block => RexCursorStyle::Bar,
                     RexCursorStyle::Bar => RexCursorStyle::Underline,
@@ -428,19 +451,19 @@ fn handle_settings_key(host: &HostConnection, state: &mut TuiState, key: KeyEven
                 state.last_cursor_style = None;
                 state.save_settings();
             }
-            11 => {
+            Some(SettingId::ChromeTheme) => {
                 let picker = open_theme_picker(state, ThemePickerKind::Chrome);
                 if let Some(modal) = &mut state.settings_modal {
                     modal.theme_picker = Some(picker);
                 }
             }
-            12 => {
+            Some(SettingId::TerminalTheme) => {
                 let picker = open_theme_picker(state, ThemePickerKind::Terminal);
                 if let Some(modal) = &mut state.settings_modal {
                     modal.theme_picker = Some(picker);
                 }
             }
-            13 => {
+            Some(SettingId::ToastDelivery) => {
                 state.tui_config.toast_delivery = state.tui_config.toast_delivery.next();
                 state.save_tui_config();
                 state.push_toast(
@@ -449,7 +472,7 @@ fn handle_settings_key(host: &HostConnection, state: &mut TuiState, key: KeyEven
                     ToastLevel::Info,
                 );
             }
-            14 => {
+            Some(SettingId::ToastPosition) => {
                 state.tui_config.toast_position = state.tui_config.toast_position.toggle();
                 state.save_tui_config();
                 state.push_toast(
@@ -458,7 +481,7 @@ fn handle_settings_key(host: &HostConnection, state: &mut TuiState, key: KeyEven
                     ToastLevel::Info,
                 );
             }
-            15 => {
+            Some(SettingId::ToastDuration) => {
                 state.tui_config.toast_seconds = match state.tui_config.toast_seconds {
                     2 => 4,
                     4 => 6,
@@ -467,47 +490,47 @@ fn handle_settings_key(host: &HostConnection, state: &mut TuiState, key: KeyEven
                 };
                 state.save_tui_config();
             }
-            16 => {
+            Some(SettingId::SoundMode) => {
                 state.tui_config.sound_mode = state.tui_config.sound_mode.toggle();
                 state.save_tui_config();
             }
-            17 => {
+            Some(SettingId::PlaySounds) => {
                 state.settings.notifications.play_sounds =
                     !state.settings.notifications.play_sounds;
                 state.save_settings();
             }
-            18 => {
+            Some(SettingId::SystemNotifications) => {
                 state.settings.notifications.system_notifications =
                     !state.settings.notifications.system_notifications;
                 state.save_settings();
             }
-            19 => {
+            Some(SettingId::ShowInTabs) => {
                 state.settings.notifications.show_in_tabs =
                     !state.settings.notifications.show_in_tabs;
                 state.save_settings();
             }
-            20 => {
+            Some(SettingId::ShowWorkingInTabs) => {
                 state.settings.notifications.show_working_in_tabs =
                     !state.settings.notifications.show_working_in_tabs;
                 state.save_settings();
             }
-            21 => {
+            Some(SettingId::NotifyDone) => {
                 state.settings.notifications.done = !state.settings.notifications.done;
                 state.save_settings();
             }
-            22 => {
+            Some(SettingId::NotifyBlocked) => {
                 state.settings.notifications.blocked = !state.settings.notifications.blocked;
                 state.save_settings();
             }
-            23 => {
+            Some(SettingId::NotifyError) => {
                 state.settings.notifications.error = !state.settings.notifications.error;
                 state.save_settings();
             }
-            24 => {
+            Some(SettingId::NotifyWorking) => {
                 state.settings.notifications.working = !state.settings.notifications.working;
                 state.save_settings();
             }
-            25 => {
+            Some(SettingId::ProgramMessages) => {
                 state.settings.notifications.program_messages =
                     !state.settings.notifications.program_messages;
                 state.save_settings();
@@ -1046,9 +1069,11 @@ fn handle_prefix_key(
             let mut list = ListState::default();
             list.select(Some(0));
             state.settings_modal = Some(SettingsModalState {
+                section: SettingsSection::General,
                 list,
                 editing_prefix: None,
                 theme_picker: None,
+                tab_hits: Vec::new(),
             });
         }
         KeyCode::Char('b') => {
@@ -1324,6 +1349,23 @@ pub(crate) fn handle_mouse(
             }
         } else if !matches!(mouse.kind, MouseEventKind::Down(_)) {
             state.tab_menu = Some(menu);
+        }
+        return;
+    }
+
+    if let Some(modal) = &mut state.settings_modal {
+        if modal.theme_picker.is_none()
+            && modal.editing_prefix.is_none()
+            && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && let Some((_, sec)) = modal.tab_hits.iter().find(|(r, _)| {
+                mouse.column >= r.x
+                    && mouse.column < r.right()
+                    && mouse.row >= r.y
+                    && mouse.row < r.bottom()
+            })
+        {
+            modal.section = *sec;
+            modal.list.select(Some(0));
         }
         return;
     }

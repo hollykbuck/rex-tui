@@ -187,8 +187,8 @@ pub(crate) fn render(
         );
     }
 
-    if state.settings_modal.is_some() {
-        let rows = settings_rows(state);
+    if let Some(section) = state.settings_modal.as_ref().map(|m| m.section) {
+        let rows = settings_rows(state, section);
         let theme = state.theme;
         if let Some(modal) = &mut state.settings_modal {
             render_settings_modal(f, &rows, modal, &theme, full_area);

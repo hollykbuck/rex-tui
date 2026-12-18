@@ -298,10 +298,75 @@ pub(crate) struct ServerPanelState {
     pub(crate) show_qr: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettingsSection {
+    General,
+    Appearance,
+    ToastSound,
+    Notifications,
+}
+
+impl SettingsSection {
+    pub(crate) const ALL: [Self; 4] = [
+        Self::General,
+        Self::Appearance,
+        Self::ToastSound,
+        Self::Notifications,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::General => "1:General",
+            Self::Appearance => "2:Appearance",
+            Self::ToastSound => "3:Toast & Sound",
+            Self::Notifications => "4:Notifications",
+        }
+    }
+
+    pub(crate) fn step(self, delta: isize) -> Self {
+        let len = Self::ALL.len() as isize;
+        let idx = Self::ALL.iter().position(|&s| s == self).unwrap_or(0) as isize;
+        let next = (idx + delta).rem_euclid(len) as usize;
+        Self::ALL[next]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettingId {
+    PrefixKey,
+    MouseCapture,
+    ScrollStep,
+    StatusBar,
+    Sidebar,
+    SyncSharedHosts,
+    LocalRexConfig,
+    GeneratedTitles,
+    AgentSessionNaming,
+    ForceCursorStyle,
+    CursorStyle,
+    ChromeTheme,
+    TerminalTheme,
+    ToastDelivery,
+    ToastPosition,
+    ToastDuration,
+    SoundMode,
+    PlaySounds,
+    SystemNotifications,
+    ShowInTabs,
+    ShowWorkingInTabs,
+    NotifyDone,
+    NotifyBlocked,
+    NotifyError,
+    NotifyWorking,
+    ProgramMessages,
+}
+
 pub(crate) struct SettingsModalState {
+    pub(crate) section: SettingsSection,
     pub(crate) list: ListState,
     pub(crate) editing_prefix: Option<String>,
     pub(crate) theme_picker: Option<ThemePickerState>,
+    pub(crate) tab_hits: Vec<(Rect, SettingsSection)>,
 }
 
 #[derive(Clone, Debug)]
