@@ -44,21 +44,39 @@ jobs:
         with:
           version: "0.17.1"
 
-      - name: Cache Zig packages
-        uses: actions/cache@v4
+      - name: Restore Zig packages
+        id: zig-cache
+        uses: actions/cache/restore@v4
         with:
-          path: ${{ runner.temp }}/zig-global-cache/p
+          path: |
+            ${{ runner.temp }}/zig-global-cache/p
+            ${{ runner.temp }}/ghostty-prefetch/*.tar.gz
           key: zig-tui-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'mise.toml') }}
           restore-keys: zig-tui-${{ matrix.target }}-
 
-      - name: Test rex-tui
+      # On Windows runners, native-tls rejects tip.files.ghostty.org; Git Bash's curl works.
+      - name: Prefetch Ghostty source and Zig packages
+        shell: bash
         env:
           ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
+        run: |
+          py=$(command -v python3 || command -v python)
+          "$py" scripts/prefetch-ghostty.py
+
+      - name: Save Zig packages
+        if: steps.zig-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ runner.temp }}/zig-global-cache/p
+            ${{ runner.temp }}/ghostty-prefetch/*.tar.gz
+          key: ${{ steps.zig-cache.outputs.cache-primary-key }}
+
+      - name: Test rex-tui
         run: cargo test --locked --no-default-features --features tui --bin rex-tui
 
       - name: Build release rex-tui
         env:
-          ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
           CARGO_PROFILE_RELEASE_LTO: thin
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
           CARGO_PROFILE_RELEASE_STRIP: symbols
