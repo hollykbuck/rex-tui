@@ -71,7 +71,7 @@ fn is_agent_program(prog: &str) -> bool {
     )
 }
 
-fn format_tab_program_tag(
+pub(crate) fn format_tab_program_tag(
     label: &str,
     program: Option<&str>,
     include_shells: bool,
@@ -92,7 +92,7 @@ fn format_tab_program_tag(
     Some(format!("[{prog}]"))
 }
 
-fn tab_indicator_suffix(indicator: TabIndicator) -> String {
+pub(crate) fn tab_indicator_suffix(indicator: TabIndicator) -> String {
     match indicator {
         TabIndicator::None => String::new(),
         TabIndicator::Done => " ✓".into(),

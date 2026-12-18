@@ -27,14 +27,16 @@ use std::io::{self, Write};
 
 use crate::{
     modals::{
-        ServerAction, execute_tab_menu_action, open_tab_menu, server_panel_items, settings_rows,
+        ServerAction, TreePickerTarget, execute_tab_menu_action, open_tab_menu,
+        server_panel_items, settings_rows, tree_picker_rows,
     },
     render::{activate_sidebar_row, set_sidebar_collapsed},
     snapshot::{Snapshot, pane_content_rect},
     state::{
         CloseConfirm, CopyModeState, HostEditState, HostEntry, HostSwitcherState, SearchState,
         ServerPanelState, SettingId, SettingsModalState, SettingsSection, SidebarAction,
-        ToastLevel, TuiHostConfig, TuiState, host_label_from_endpoint, parse_prefix_spec,
+        ToastLevel, TreePickerState, TuiHostConfig, TuiState, host_label_from_endpoint,
+        parse_prefix_spec,
     },
     theme::{
         ThemePickerKind, apply_theme_picker_entry, filtered_theme_entries, open_theme_picker,
@@ -966,26 +968,63 @@ fn handle_session_picker_key(
     let Some(picker) = &mut state.session_picker else {
         return;
     };
+    let rows = tree_picker_rows(snap, &picker.expanded);
+    let selected = picker.list.selected().unwrap_or(0);
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') => {
             state.session_picker = None;
         }
         KeyCode::Up | KeyCode::Char('k') => {
-            move_list_selection(picker, snap.sessions.len(), -1);
+            move_list_selection(&mut picker.list, rows.len(), -1);
         }
         KeyCode::Down | KeyCode::Char('j') => {
-            move_list_selection(picker, snap.sessions.len(), 1);
+            move_list_selection(&mut picker.list, rows.len(), 1);
+        }
+        KeyCode::Right | KeyCode::Char('l') => {
+            if let Some(row) = rows.get(selected) {
+                picker.expanded.insert(row.parent_session.clone());
+            }
+        }
+        KeyCode::Left | KeyCode::Char('h') => {
+            if let Some(row) = rows.get(selected) {
+                let parent = row.parent_session.clone();
+                if picker.expanded.remove(&parent) {
+                    let next_rows = tree_picker_rows(snap, &picker.expanded);
+                    if let Some(parent_idx) = next_rows
+                        .iter()
+                        .position(|r| r.target == TreePickerTarget::Session(parent.clone()))
+                    {
+                        picker.list.select(Some(parent_idx));
+                    }
+                }
+            }
         }
         KeyCode::Enter => {
-            if let Some(idx) = picker.selected()
-                && let Some(session) = snap.sessions.get(idx)
-            {
-                let _ = host.commands.send(HostCommand::Select(session.id.clone()));
-                state
-                    .settings
-                    .sessions
-                    .insert(canonical_endpoint(&state.current_endpoint), session.id.clone());
-                state.save_settings();
+            if let Some(row) = rows.get(selected) {
+                match &row.target {
+                    TreePickerTarget::Session(sid) => {
+                        let _ = host.commands.send(HostCommand::Select(sid.clone()));
+                        state
+                            .settings
+                            .sessions
+                            .insert(canonical_endpoint(&state.current_endpoint), sid.clone());
+                        state.save_settings();
+                    }
+                    TreePickerTarget::Tab { session, window } => {
+                        if snap.session_id.as_deref() != Some(session.as_str()) {
+                            let _ = host.commands.send(HostCommand::Select(session.clone()));
+                            state.settings.sessions.insert(
+                                canonical_endpoint(&state.current_endpoint),
+                                session.clone(),
+                            );
+                            state.save_settings();
+                        }
+                        let _ = host.commands.send(HostCommand::Request {
+                            method: "session.focus_window".into(),
+                            payload: json!({"session_id": session, "window_id": window}),
+                        });
+                    }
+                }
             }
             state.session_picker = None;
         }
@@ -1130,6 +1169,10 @@ fn handle_prefix_key(
             });
         }
         KeyCode::Char('s') => {
+            let mut expanded = std::collections::HashSet::new();
+            if let Some(sid) = &snap.session_id {
+                expanded.insert(sid.clone());
+            }
             let mut list = ListState::default();
             let current_idx = snap
                 .session_id
@@ -1137,7 +1180,14 @@ fn handle_prefix_key(
                 .and_then(|id| snap.sessions.iter().position(|s| s.id == id))
                 .or_else(|| (!snap.sessions.is_empty()).then_some(0));
             list.select(current_idx);
-            state.session_picker = Some(list);
+            state.session_picker = Some(TreePickerState { list, expanded });
+        }
+        KeyCode::Char('w') => {
+            let expanded: std::collections::HashSet<String> =
+                snap.sessions.iter().map(|s| s.id.clone()).collect();
+            let mut list = ListState::default();
+            list.select((!snap.sessions.is_empty()).then_some(0));
+            state.session_picker = Some(TreePickerState { list, expanded });
         }
         KeyCode::Char('c') | KeyCode::Char('t') => new_tab(host, snap),
         KeyCode::Char('C') => {

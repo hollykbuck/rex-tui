@@ -397,6 +397,11 @@ pub(crate) struct TabHit {
     pub(crate) label: String,
 }
 
+pub(crate) struct TreePickerState {
+    pub(crate) list: ListState,
+    pub(crate) expanded: HashSet<String>,
+}
+
 pub(crate) struct TabMenuState {
     pub(crate) session: String,
     pub(crate) window: Option<String>,
@@ -423,7 +428,7 @@ pub(crate) struct TuiState {
     pub(crate) last_sidebar_rows: Vec<SidebarRow>,
     pub(crate) last_tab_hits: Vec<TabHit>,
     pub(crate) tab_menu: Option<TabMenuState>,
-    pub(crate) session_picker: Option<ListState>,
+    pub(crate) session_picker: Option<TreePickerState>,
     pub(crate) host_switcher: Option<HostSwitcherState>,
     pub(crate) server_panel: Option<ServerPanelState>,
     pub(crate) settings_modal: Option<SettingsModalState>,

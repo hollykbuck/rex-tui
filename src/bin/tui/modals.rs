@@ -9,15 +9,18 @@ use rex_rune::{
     connection::{HostCommand, HostConnection},
     hosts::canonical_endpoint,
     settings::terminal::CursorStyle as RexCursorStyle,
+    terminal::Frame,
 };
 use serde_json::json;
+use std::{collections::HashSet, sync::Arc};
 
 use crate::{
     input::{new_tab, new_tab_in_session},
+    render::{format_tab_program_tag, render_vt_frame, tab_indicator_suffix},
     snapshot::Snapshot,
     state::{
         CloseConfirm, HostSwitcherState, ServerPanelState, SettingId, SettingsModalState,
-        SettingsSection, TabMenuState, TuiState,
+        SettingsSection, TabMenuState, TreePickerState, TuiState,
     },
     theme::{ThemePickerKind, TuiTheme, filtered_theme_entries, terminal_theme_label},
     ui::{centered_rect, modal_block},
@@ -43,42 +46,143 @@ fn list_highlight_style(theme: &TuiTheme) -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TreePickerTarget {
+    Session(String),
+    Tab { session: String, window: String },
+}
+
+pub(crate) struct TreePickerRow {
+    pub(crate) display: String,
+    pub(crate) preview_title: String,
+    pub(crate) active: bool,
+    pub(crate) frame: Option<Arc<Frame>>,
+    pub(crate) target: TreePickerTarget,
+    pub(crate) parent_session: String,
+}
+
+pub(crate) fn tree_picker_rows(
+    snap: &Snapshot,
+    expanded: &HashSet<String>,
+) -> Vec<TreePickerRow> {
+    let mut rows = Vec::new();
+    for sess in &snap.picker_sessions {
+        let is_exp = expanded.contains(&sess.id);
+        let arrow = if sess.tabs.is_empty() {
+            " "
+        } else if is_exp {
+            "▾"
+        } else {
+            "▸"
+        };
+        let mark = if sess.active { "*" } else { " " };
+        let count = if sess.tabs.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", sess.tabs.len())
+        };
+        rows.push(TreePickerRow {
+            display: format!(" {arrow}{mark} {}{count}", sess.label),
+            preview_title: sess.label.clone(),
+            active: sess.active,
+            frame: sess.preview_frame.clone(),
+            target: TreePickerTarget::Session(sess.id.clone()),
+            parent_session: sess.id.clone(),
+        });
+        if is_exp {
+            for (idx, tab) in sess.tabs.iter().enumerate() {
+                let tmark = if tab.active { "*" } else { " " };
+                let suffix = tab_indicator_suffix(tab.indicator);
+                let tag = format_tab_program_tag(&tab.label, tab.program.as_deref(), true)
+                    .map(|t| format!(" {t}"))
+                    .unwrap_or_default();
+                rows.push(TreePickerRow {
+                    display: format!("    {tmark} {}:{}{}{}", idx + 1, tab.label, tag, suffix),
+                    preview_title: format!("{} / {}:{}", sess.label, idx + 1, tab.label),
+                    active: sess.active && tab.active,
+                    frame: tab.preview_frame.clone(),
+                    target: TreePickerTarget::Tab {
+                        session: sess.id.clone(),
+                        window: tab.id.clone(),
+                    },
+                    parent_session: sess.id.clone(),
+                });
+            }
+        }
+    }
+    rows
+}
+
 pub(crate) fn render_session_picker(
     f: &mut ratatui::Frame<'_>,
     snap: &Snapshot,
-    picker_state: &mut ListState,
+    picker: &mut TreePickerState,
     theme: &TuiTheme,
     area: Rect,
 ) {
-    let width = area.width.min(56).max(24);
-    let height = area.height.min((snap.sessions.len() as u16 + 4).max(6));
+    let rows = tree_picker_rows(snap, &picker.expanded);
+    if rows.is_empty() {
+        picker.list.select(None);
+    } else if picker.list.selected().is_none_or(|i| i >= rows.len()) {
+        picker.list.select(Some(0));
+    }
+
+    let width = (area.width * 85 / 100).max(48).min(area.width);
+    let height = (area.height * 82 / 100).max(14).min(area.height);
     let popup = centered_rect(area, width, height);
     f.render_widget(Clear, popup);
 
-    let items: Vec<ListItem> = snap
-        .sessions
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+        .split(popup);
+
+    let items: Vec<ListItem> = rows
         .iter()
-        .map(|s| {
-            let mark = if snap.session_id.as_deref() == Some(s.id.as_str()) {
-                "* "
+        .map(|row| {
+            let style = if row.active {
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD)
             } else {
-                "  "
+                Style::default().fg(theme.ink)
             };
-            ListItem::new(format!("{mark}{}", s.label))
+            ListItem::new(row.display.as_str()).style(style)
         })
         .collect();
 
     let list = List::new(items)
         .block(
             modal_block(
-                " Sessions (Enter: switch, c: new, Esc: close) ",
+                " Tree Picker (↑/↓: move, ←/→: fold, Enter: switch, c: new, Esc: close) ",
                 theme.accent,
                 theme.popover,
             )
             .style(Style::default().bg(theme.popover).fg(theme.ink)),
         )
         .highlight_style(list_highlight_style(theme));
-    f.render_stateful_widget(list, popup, picker_state);
+    f.render_stateful_widget(list, chunks[0], &mut picker.list);
+
+    let selected_row = picker.list.selected().and_then(|i| rows.get(i));
+    let preview_title = selected_row
+        .map(|r| format!(" Preview: {} ", r.preview_title))
+        .unwrap_or_else(|| " Preview ".to_string());
+    let preview_block = modal_block(preview_title, theme.border_subtle, theme.ground)
+        .style(Style::default().bg(theme.ground).fg(theme.ink));
+    let inner_preview = preview_block.inner(chunks[1]);
+    f.render_widget(preview_block, chunks[1]);
+
+    if let Some(row) = selected_row {
+        if let Some(frame) = &row.frame {
+            render_vt_frame(f, frame, inner_preview, false);
+        } else {
+            let msg = Paragraph::new(Line::from(Span::styled(
+                "  (no cached terminal frame — press Enter to attach)",
+                Style::default().fg(theme.muted),
+            )));
+            f.render_widget(msg, inner_preview);
+        }
+    }
 }
 
 pub(crate) fn render_host_switcher(
@@ -752,7 +856,8 @@ pub(crate) fn render_help_modal(
         Line::from("  [              Enter Vim Copy Mode (v/V/C-v, y, /, n/N)"),
         Line::from("  /              Search scrollback"),
         Line::from("  PgUp / PgDn    Scroll up / down"),
-        Line::from("  s / C          Session picker / new session"),
+        Line::from("  s / w          Tree picker (sessions / tabs + preview)"),
+        Line::from("  C              New session"),
         Line::from("  H              Host switcher (saved + shared + custom)"),
         Line::from("  I              Server info, Tailscale, & Device Pairing"),
         Line::from("  b / e          Toggle sidebar / focus sidebar"),

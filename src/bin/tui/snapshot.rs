@@ -33,6 +33,23 @@ pub(crate) struct SessionSummary {
     pub(crate) label: String,
 }
 
+pub(crate) struct PickerTabEntry {
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) active: bool,
+    pub(crate) indicator: TabIndicator,
+    pub(crate) program: Option<String>,
+    pub(crate) preview_frame: Option<Arc<Frame>>,
+}
+
+pub(crate) struct PickerSessionEntry {
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) active: bool,
+    pub(crate) tabs: Vec<PickerTabEntry>,
+    pub(crate) preview_frame: Option<Arc<Frame>>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TabIndicator {
     None,
@@ -83,12 +100,14 @@ pub(crate) struct Snapshot {
     pub(crate) yanked_texts: Vec<String>,
     pub(crate) notices: Vec<DesktopNotice>,
     pub(crate) bells: Vec<(String, String)>,
+    pub(crate) picker_sessions: Vec<PickerSessionEntry>,
 }
 
 pub(crate) fn capture_snapshot(
     host: &HostConnection,
     body: Rect,
     generated_titles: bool,
+    include_picker: bool,
 ) -> Snapshot {
     let mut model = host.model.lock().expect("host model");
     let notices = std::mem::take(&mut model.notices);
@@ -245,6 +264,68 @@ pub(crate) fn capture_snapshot(
         }
     }
 
+    let picker_sessions = if include_picker {
+        model
+            .sessions
+            .iter()
+            .map(|s| {
+                let is_active_sess = session_id.as_deref() == Some(s.session_id.as_str());
+                let sess_active_win = model
+                    .active_window_id(&s.session_id)
+                    .map(str::to_owned);
+                let tabs: Vec<PickerTabEntry> = model
+                    .views
+                    .get(&s.session_id)
+                    .map(|view| {
+                        view.windows
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, w)| {
+                                let id = w.window_id.clone()?;
+                                let label = tab_display_label(&model, w, idx, generated_titles);
+                                let active = sess_active_win.as_deref() == Some(id.as_str());
+                                let indicator = tab_indicator(w, &model.activity, &model.progress);
+                                let program = tab_program(&model, w);
+                                let preview_frame = focused_block_id_of(w).and_then(|b| {
+                                    model
+                                        .terminals
+                                        .get(b)
+                                        .and_then(|c| c.model.lock().expect("terminal model").frame.clone())
+                                });
+                                Some(PickerTabEntry {
+                                    id,
+                                    label,
+                                    active,
+                                    indicator,
+                                    program,
+                                    preview_frame,
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let preview_frame = tabs
+                    .iter()
+                    .find(|t| t.active)
+                    .or_else(|| tabs.first())
+                    .and_then(|t| t.preview_frame.clone());
+                PickerSessionEntry {
+                    id: s.session_id.clone(),
+                    label: if s.label.is_empty() {
+                        s.session_id.clone()
+                    } else {
+                        s.label.clone()
+                    },
+                    active: is_active_sess,
+                    tabs,
+                    preview_frame,
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     Snapshot {
         connected,
         status,
@@ -263,6 +344,7 @@ pub(crate) fn capture_snapshot(
         yanked_texts,
         notices,
         bells,
+        picker_sessions,
     }
 }
 
