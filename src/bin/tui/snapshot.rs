@@ -33,13 +33,22 @@ pub(crate) struct SessionSummary {
     pub(crate) label: String,
 }
 
+#[derive(Clone)]
+pub(crate) struct PickerPaneEntry {
+    pub(crate) block_id: String,
+    pub(crate) rect: [f64; 4],
+    pub(crate) focused: bool,
+    pub(crate) program: Option<String>,
+    pub(crate) frame: Option<Arc<Frame>>,
+}
+
 pub(crate) struct PickerTabEntry {
     pub(crate) id: String,
     pub(crate) label: String,
     pub(crate) active: bool,
     pub(crate) indicator: TabIndicator,
     pub(crate) program: Option<String>,
-    pub(crate) preview_frame: Option<Arc<Frame>>,
+    pub(crate) panes: Vec<PickerPaneEntry>,
 }
 
 pub(crate) struct PickerSessionEntry {
@@ -47,7 +56,7 @@ pub(crate) struct PickerSessionEntry {
     pub(crate) label: String,
     pub(crate) active: bool,
     pub(crate) tabs: Vec<PickerTabEntry>,
-    pub(crate) preview_frame: Option<Arc<Frame>>,
+    pub(crate) preview_panes: Vec<PickerPaneEntry>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -286,29 +295,43 @@ pub(crate) fn capture_snapshot(
                                 let active = sess_active_win.as_deref() == Some(id.as_str());
                                 let indicator = tab_indicator(w, &model.activity, &model.progress);
                                 let program = tab_program(&model, w);
-                                let preview_frame = focused_block_id_of(w).and_then(|b| {
-                                    model
-                                        .terminals
-                                        .get(b)
-                                        .and_then(|c| c.model.lock().expect("terminal model").frame.clone())
-                                });
+                                let (placements, _) = layout::placements(w, None);
+                                let panes: Vec<PickerPaneEntry> = placements
+                                    .into_iter()
+                                    .map(|placement| {
+                                        let focused = w.focused_block_id.as_deref()
+                                            == Some(placement.block.as_str());
+                                        let program = block_program(&model, &placement.block);
+                                        let frame = model.terminals.get(&placement.block).and_then(
+                                            |c| c.model.lock().expect("terminal model").frame.clone(),
+                                        );
+                                        PickerPaneEntry {
+                                            block_id: placement.block,
+                                            rect: placement.rect,
+                                            focused,
+                                            program,
+                                            frame,
+                                        }
+                                    })
+                                    .collect();
                                 Some(PickerTabEntry {
                                     id,
                                     label,
                                     active,
                                     indicator,
                                     program,
-                                    preview_frame,
+                                    panes,
                                 })
                             })
                             .collect()
                     })
                     .unwrap_or_default();
-                let preview_frame = tabs
+                let preview_panes = tabs
                     .iter()
                     .find(|t| t.active)
                     .or_else(|| tabs.first())
-                    .and_then(|t| t.preview_frame.clone());
+                    .map(|t| t.panes.clone())
+                    .unwrap_or_default();
                 PickerSessionEntry {
                     id: s.session_id.clone(),
                     label: if s.label.is_empty() {
@@ -318,7 +341,7 @@ pub(crate) fn capture_snapshot(
                     },
                     active: is_active_sess,
                     tabs,
-                    preview_frame,
+                    preview_panes,
                 }
             })
             .collect()
@@ -541,8 +564,7 @@ pub(crate) fn normalize_program_name(raw: &str) -> Option<String> {
     (!clean.is_empty()).then(|| clean.to_owned())
 }
 
-fn tab_program(model: &HostModel, window: &rexrs::api::session::Window) -> Option<String> {
-    let block = focused_block_id_of(window)?;
+fn block_program(model: &HostModel, block: &str) -> Option<String> {
     let from_activity = model.activity.get(block).and_then(|records| {
         let rank = |s: ProgramState| match s {
             ProgramState::Idle => 0,
@@ -559,6 +581,11 @@ fn tab_program(model: &HostModel, window: &rexrs::api::session::Window) -> Optio
     });
     let raw = from_activity.or_else(|| model.programs.get(block).map(String::as_str))?;
     normalize_program_name(raw)
+}
+
+fn tab_program(model: &HostModel, window: &rexrs::api::session::Window) -> Option<String> {
+    let block = focused_block_id_of(window)?;
+    block_program(model, block)
 }
 
 fn tab_display_label(

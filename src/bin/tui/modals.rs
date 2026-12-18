@@ -3,21 +3,20 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Clear, List, ListItem, ListState, Paragraph},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
 };
 use rex_rune::{
     connection::{HostCommand, HostConnection},
     hosts::canonical_endpoint,
     settings::terminal::CursorStyle as RexCursorStyle,
-    terminal::Frame,
 };
 use serde_json::json;
-use std::{collections::HashSet, sync::Arc};
+use std::collections::HashSet;
 
 use crate::{
     input::{new_tab, new_tab_in_session},
     render::{format_tab_program_tag, render_vt_frame, tab_indicator_suffix},
-    snapshot::Snapshot,
+    snapshot::{PickerPaneEntry, Snapshot, normalized_to_rect},
     state::{
         CloseConfirm, HostSwitcherState, ServerPanelState, SettingId, SettingsModalState,
         SettingsSection, TabMenuState, TreePickerState, TuiState,
@@ -49,16 +48,29 @@ fn list_highlight_style(theme: &TuiTheme) -> Style {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TreePickerTarget {
     Session(String),
-    Tab { session: String, window: String },
+    Tab {
+        session: String,
+        window: String,
+    },
+    Pane {
+        session: String,
+        window: String,
+        block: String,
+    },
 }
 
 pub(crate) struct TreePickerRow {
     pub(crate) display: String,
     pub(crate) preview_title: String,
     pub(crate) active: bool,
-    pub(crate) frame: Option<Arc<Frame>>,
+    pub(crate) preview_panes: Vec<PickerPaneEntry>,
     pub(crate) target: TreePickerTarget,
-    pub(crate) parent_session: String,
+    pub(crate) fold_key: Option<String>,
+    pub(crate) parent_key: Option<String>,
+}
+
+pub(crate) fn picker_tab_fold_key(session_id: &str, window_id: &str) -> String {
+    format!("tab:{session_id}:{window_id}")
 }
 
 pub(crate) fn tree_picker_rows(
@@ -85,9 +97,10 @@ pub(crate) fn tree_picker_rows(
             display: format!(" {arrow}{mark} {}{count}", sess.label),
             preview_title: sess.label.clone(),
             active: sess.active,
-            frame: sess.preview_frame.clone(),
+            preview_panes: sess.preview_panes.clone(),
             target: TreePickerTarget::Session(sess.id.clone()),
-            parent_session: sess.id.clone(),
+            fold_key: (!sess.tabs.is_empty()).then(|| sess.id.clone()),
+            parent_key: None,
         });
         if is_exp {
             for (idx, tab) in sess.tabs.iter().enumerate() {
@@ -96,17 +109,71 @@ pub(crate) fn tree_picker_rows(
                 let tag = format_tab_program_tag(&tab.label, tab.program.as_deref(), true)
                     .map(|t| format!(" {t}"))
                     .unwrap_or_default();
+                let multi_pane = tab.panes.len() > 1;
+                let tab_key = picker_tab_fold_key(&sess.id, &tab.id);
+                let tab_exp = multi_pane && expanded.contains(&tab_key);
+                let tarrow = if !multi_pane {
+                    " "
+                } else if tab_exp {
+                    "▾"
+                } else {
+                    "▸"
+                };
+                let pane_count = if multi_pane {
+                    format!(" [{}p]", tab.panes.len())
+                } else {
+                    String::new()
+                };
                 rows.push(TreePickerRow {
-                    display: format!("    {tmark} {}:{}{}{}", idx + 1, tab.label, tag, suffix),
+                    display: format!(
+                        "   {tarrow}{tmark} {}:{}{}{}{}",
+                        idx + 1,
+                        tab.label,
+                        tag,
+                        pane_count,
+                        suffix
+                    ),
                     preview_title: format!("{} / {}:{}", sess.label, idx + 1, tab.label),
                     active: sess.active && tab.active,
-                    frame: tab.preview_frame.clone(),
+                    preview_panes: tab.panes.clone(),
                     target: TreePickerTarget::Tab {
                         session: sess.id.clone(),
                         window: tab.id.clone(),
                     },
-                    parent_session: sess.id.clone(),
+                    fold_key: multi_pane.then(|| tab_key.clone()),
+                    parent_key: Some(sess.id.clone()),
                 });
+                if tab_exp {
+                    for (pidx, pane) in tab.panes.iter().enumerate() {
+                        let pmark = if pane.focused { "*" } else { " " };
+                        let prog = pane.program.as_deref().unwrap_or("shell");
+                        let dims = pane
+                            .frame
+                            .as_ref()
+                            .map(|f| format!(" [{}x{}]", f.cols, f.rows))
+                            .unwrap_or_default();
+                        let mut single = pane.clone();
+                        single.rect = [0.0, 0.0, 1.0, 1.0];
+                        rows.push(TreePickerRow {
+                            display: format!("      {pmark} ({pidx}) {prog}{dims}"),
+                            preview_title: format!(
+                                "{} / {}:{} / ({pidx}) {prog}",
+                                sess.label,
+                                idx + 1,
+                                tab.label
+                            ),
+                            active: sess.active && tab.active && pane.focused,
+                            preview_panes: vec![single],
+                            target: TreePickerTarget::Pane {
+                                session: sess.id.clone(),
+                                window: tab.id.clone(),
+                                block: pane.block_id.clone(),
+                            },
+                            fold_key: None,
+                            parent_key: Some(tab_key.clone()),
+                        });
+                    }
+                }
             }
         }
     }
@@ -120,6 +187,16 @@ pub(crate) fn render_session_picker(
     theme: &TuiTheme,
     area: Rect,
 ) {
+    if picker.expand_all_tabs && !snap.picker_sessions.is_empty() {
+        picker.expand_all_tabs = false;
+        for s in &snap.picker_sessions {
+            for t in &s.tabs {
+                if t.panes.len() > 1 {
+                    picker.expanded.insert(picker_tab_fold_key(&s.id, &t.id));
+                }
+            }
+        }
+    }
     let rows = tree_picker_rows(snap, &picker.expanded);
     if rows.is_empty() {
         picker.list.select(None);
@@ -173,14 +250,66 @@ pub(crate) fn render_session_picker(
     f.render_widget(preview_block, chunks[1]);
 
     if let Some(row) = selected_row {
-        if let Some(frame) = &row.frame {
-            render_vt_frame(f, frame, inner_preview, false);
+        render_picker_preview(f, &row.preview_panes, theme, inner_preview);
+    }
+}
+
+fn render_picker_preview(
+    f: &mut ratatui::Frame<'_>,
+    panes: &[PickerPaneEntry],
+    theme: &TuiTheme,
+    area: Rect,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    if panes.is_empty() {
+        let msg = Paragraph::new(Line::from(Span::styled(
+            "  (no cached terminal frame — press Enter to attach)",
+            Style::default().fg(theme.muted),
+        )));
+        f.render_widget(msg, area);
+        return;
+    }
+    if panes.len() == 1 {
+        if let Some(frame) = &panes[0].frame {
+            render_vt_frame(f, frame, area, false);
         } else {
             let msg = Paragraph::new(Line::from(Span::styled(
                 "  (no cached terminal frame — press Enter to attach)",
                 Style::default().fg(theme.muted),
             )));
-            f.render_widget(msg, inner_preview);
+            f.render_widget(msg, area);
+        }
+        return;
+    }
+    for (idx, pane) in panes.iter().enumerate() {
+        let rect = normalized_to_rect(pane.rect, area);
+        if rect.width == 0 || rect.height == 0 {
+            continue;
+        }
+        let border_style = if pane.focused {
+            Style::default().fg(theme.accent)
+        } else {
+            Style::default().fg(theme.border_subtle)
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(border_style)
+            .title(format!(" ({idx}) "));
+        let inner = block.inner(rect);
+        f.render_widget(block, rect);
+        if inner.width == 0 || inner.height == 0 {
+            continue;
+        }
+        if let Some(frame) = &pane.frame {
+            render_vt_frame(f, frame, inner, false);
+        } else {
+            let msg = Paragraph::new(Line::from(Span::styled(
+                " (no cached frame)",
+                Style::default().fg(theme.muted),
+            )));
+            f.render_widget(msg, inner);
         }
     }
 }

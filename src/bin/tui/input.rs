@@ -993,18 +993,24 @@ fn handle_session_picker_key(
             move_list_selection(&mut picker.list, rows.len(), 1);
         }
         KeyCode::Right | KeyCode::Char('l') => {
-            if let Some(row) = rows.get(selected) {
-                picker.expanded.insert(row.parent_session.clone());
+            if let Some(key) = rows.get(selected).and_then(|r| r.fold_key.as_ref()) {
+                picker.expanded.insert(key.clone());
             }
         }
         KeyCode::Left | KeyCode::Char('h') => {
             if let Some(row) = rows.get(selected) {
-                let parent = row.parent_session.clone();
-                if picker.expanded.remove(&parent) {
+                let collapsed_self = row
+                    .fold_key
+                    .as_ref()
+                    .is_some_and(|k| picker.expanded.remove(k));
+                if !collapsed_self
+                    && let Some(parent_key) = row.parent_key.clone()
+                    && picker.expanded.remove(&parent_key)
+                {
                     let next_rows = tree_picker_rows(snap, &picker.expanded);
                     if let Some(parent_idx) = next_rows
                         .iter()
-                        .position(|r| r.target == TreePickerTarget::Session(parent.clone()))
+                        .position(|r| r.fold_key.as_deref() == Some(parent_key.as_str()))
                     {
                         picker.list.select(Some(parent_idx));
                     }
@@ -1034,6 +1040,28 @@ fn handle_session_picker_key(
                         let _ = host.commands.send(HostCommand::Request {
                             method: "session.focus_window".into(),
                             payload: json!({"session_id": session, "window_id": window}),
+                        });
+                    }
+                    TreePickerTarget::Pane {
+                        session,
+                        window,
+                        block,
+                    } => {
+                        if snap.session_id.as_deref() != Some(session.as_str()) {
+                            let _ = host.commands.send(HostCommand::Select(session.clone()));
+                            state.settings.sessions.insert(
+                                canonical_endpoint(&state.current_endpoint),
+                                session.clone(),
+                            );
+                            state.save_settings();
+                        }
+                        let _ = host.commands.send(HostCommand::Request {
+                            method: "session.focus_window".into(),
+                            payload: json!({"session_id": session, "window_id": window}),
+                        });
+                        let _ = host.commands.send(HostCommand::Request {
+                            method: "session.focus_block".into(),
+                            payload: json!({"session_id": session, "block_id": block}),
                         });
                     }
                 }
@@ -1202,14 +1230,22 @@ fn handle_prefix_key(
                 .and_then(|id| snap.sessions.iter().position(|s| s.id == id))
                 .or_else(|| (!snap.sessions.is_empty()).then_some(0));
             list.select(current_idx);
-            state.session_picker = Some(TreePickerState { list, expanded });
+            state.session_picker = Some(TreePickerState {
+                list,
+                expanded,
+                expand_all_tabs: false,
+            });
         }
         KeyCode::Char('w') => {
             let expanded: std::collections::HashSet<String> =
                 snap.sessions.iter().map(|s| s.id.clone()).collect();
             let mut list = ListState::default();
             list.select((!snap.sessions.is_empty()).then_some(0));
-            state.session_picker = Some(TreePickerState { list, expanded });
+            state.session_picker = Some(TreePickerState {
+                list,
+                expanded,
+                expand_all_tabs: true,
+            });
         }
         KeyCode::Char('c') | KeyCode::Char('t') => new_tab(host, snap),
         KeyCode::Char('C') => {

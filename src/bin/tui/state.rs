@@ -400,6 +400,7 @@ pub(crate) struct TabHit {
 pub(crate) struct TreePickerState {
     pub(crate) list: ListState,
     pub(crate) expanded: HashSet<String>,
+    pub(crate) expand_all_tabs: bool,
 }
 
 pub(crate) struct TabMenuState {
