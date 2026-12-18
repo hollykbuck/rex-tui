@@ -93,7 +93,7 @@ jobs:
           test -x "$cachix_bin"
           "$cachix_bin" --version
           echo "bin=$cachix_bin" >> "$GITHUB_OUTPUT"
-      - uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
+      - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
         with:
           name: rex-rune
           cachixBin: ${{ steps.cachix-cli.outputs.bin }}
