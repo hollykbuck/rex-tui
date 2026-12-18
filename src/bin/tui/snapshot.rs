@@ -49,6 +49,7 @@ pub(crate) struct TabSummary {
     pub(crate) label: String,
     pub(crate) active: bool,
     pub(crate) indicator: TabIndicator,
+    pub(crate) program: Option<String>,
 }
 
 pub(crate) struct ServerSnapshot {
@@ -169,11 +170,13 @@ pub(crate) fn capture_snapshot(
                     let label = tab_display_label(&model, w, idx, generated_titles);
                     let active = active_window_id.as_deref() == Some(id.as_str());
                     let indicator = tab_indicator(w, &model.activity, &model.progress);
+                    let program = tab_program(&model, w);
                     Some(TabSummary {
                         id,
                         label,
                         active,
                         indicator,
+                        program,
                     })
                 })
                 .collect()
@@ -427,6 +430,50 @@ fn is_default_tab_label(window: &rexrs::api::session::Window) -> bool {
     generated_win || label.is_none_or(|l| l == DEFAULT_TAB_LABEL)
 }
 
+fn focused_block_id_of(window: &rexrs::api::session::Window) -> Option<&str> {
+    window.focused_block_id.as_deref().or_else(|| {
+        window
+            .layers
+            .iter()
+            .flat_map(|l| &l.blocks)
+            .find_map(|b| b.block_id.as_deref())
+    })
+}
+
+pub(crate) fn normalize_program_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = if trimmed.len() > 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".exe") {
+        &trimmed[..trimmed.len() - 4]
+    } else {
+        trimmed
+    };
+    let clean = stripped.trim();
+    (!clean.is_empty()).then(|| clean.to_owned())
+}
+
+fn tab_program(model: &HostModel, window: &rexrs::api::session::Window) -> Option<String> {
+    let block = focused_block_id_of(window)?;
+    let from_activity = model.activity.get(block).and_then(|records| {
+        let rank = |s: ProgramState| match s {
+            ProgramState::Idle => 0,
+            ProgramState::Done => 1,
+            ProgramState::Working => 2,
+            ProgramState::Error => 3,
+            ProgramState::Blocked => 4,
+        };
+        records
+            .values()
+            .filter(|rec| rec.app.as_deref().is_some_and(|a| !a.trim().is_empty()))
+            .max_by_key(|rec| rank(rec.state))
+            .and_then(|rec| rec.app.as_deref())
+    });
+    let raw = from_activity.or_else(|| model.programs.get(block).map(String::as_str))?;
+    normalize_program_name(raw)
+}
+
 fn tab_display_label(
     model: &HostModel,
     window: &rexrs::api::session::Window,
@@ -436,13 +483,7 @@ fn tab_display_label(
     if !is_default_tab_label(window) {
         return window.label.clone().unwrap_or_else(|| format!("tab {}", idx + 1));
     }
-    let focused = window.focused_block_id.as_deref().or_else(|| {
-        window
-            .layers
-            .iter()
-            .flat_map(|l| &l.blocks)
-            .find_map(|b| b.block_id.as_deref())
-    });
+    let focused = focused_block_id_of(window);
     if let Some(title) = focused.and_then(|b| model.shown_title(b, generated)) {
         return title.into_owned();
     }
@@ -452,4 +493,16 @@ fn tab_display_label(
         .filter(|l| !l.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| format!("tab {}", idx + 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_program_name;
+
+    #[test]
+    fn normalize_program_strips_exe_and_whitespace() {
+        assert_eq!(normalize_program_name("  agy.EXE ").as_deref(), Some("agy"));
+        assert_eq!(normalize_program_name("pwsh.exe").as_deref(), Some("pwsh"));
+        assert_eq!(normalize_program_name("   "), None);
+    }
 }

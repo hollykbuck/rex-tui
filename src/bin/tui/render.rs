@@ -25,6 +25,73 @@ use crate::{
     ui::format_status_endpoint,
 };
 
+fn is_shell_program(prog: &str) -> bool {
+    matches!(
+        prog.to_ascii_lowercase().as_str(),
+        "pwsh"
+            | "powershell"
+            | "bash"
+            | "zsh"
+            | "sh"
+            | "fish"
+            | "cmd"
+            | "nu"
+            | "nushell"
+            | "dash"
+            | "ash"
+            | "ksh"
+            | "tcsh"
+            | "csh"
+            | "elvish"
+            | "xonsh"
+    )
+}
+
+fn is_agent_program(prog: &str) -> bool {
+    matches!(
+        prog.to_ascii_lowercase().as_str(),
+        "agy"
+            | "antigravity"
+            | "claude"
+            | "claude-code"
+            | "codex"
+            | "opencode"
+            | "pi"
+            | "pi-coding-agent"
+            | "omp"
+            | "cursor"
+            | "cursor-agent"
+            | "copilot"
+            | "gh-copilot"
+            | "kiro"
+            | "kiro-cli"
+            | "gemini"
+            | "aider"
+            | "goose"
+    )
+}
+
+fn format_tab_program_tag(
+    label: &str,
+    program: Option<&str>,
+    include_shells: bool,
+) -> Option<String> {
+    let prog = program?.trim();
+    if prog.is_empty() || (!include_shells && is_shell_program(prog)) {
+        return None;
+    }
+    let label_trim = label.trim();
+    if label_trim.eq_ignore_ascii_case(prog) {
+        return None;
+    }
+    if let Some((_, rest)) = label_trim.split_once(':')
+        && rest.trim().eq_ignore_ascii_case(prog)
+    {
+        return None;
+    }
+    Some(format!("[{prog}]"))
+}
+
 fn tab_indicator_suffix(indicator: TabIndicator) -> String {
     match indicator {
         TabIndicator::None => String::new(),
@@ -403,7 +470,13 @@ fn render_status_bar(
             tab.indicator
         };
         let suffix = tab_indicator_suffix(eff_ind);
-        let pill = Span::styled(format!(" {}:{}{} ", i + 1, tab.label, suffix), style);
+        let prog_tag = format_tab_program_tag(&tab.label, tab.program.as_deref(), false);
+        let pill_text = if let Some(tag) = &prog_tag {
+            format!(" {}:{} {}{} ", i + 1, tab.label, tag, suffix)
+        } else {
+            format!(" {}:{}{} ", i + 1, tab.label, suffix)
+        };
+        let pill = Span::styled(pill_text, style);
         let pill_x = area.x + spans.iter().map(|s| s.width()).sum::<usize>() as u16;
         let pill_w = pill.width() as u16;
         if let Some(sid) = &snap.session_id
@@ -470,6 +543,7 @@ pub(crate) fn build_sidebar_rows(snap: &Snapshot, state: &TuiState) -> Vec<Sideb
         rows.push(SidebarRow {
             label: format!("{host_prefix} {}", host.label),
             indicator: TabIndicator::None,
+            program: None,
             active: is_active_host && snap.session_id.is_none(),
             action: SidebarAction::SwitchHost(host),
         });
@@ -483,6 +557,7 @@ pub(crate) fn build_sidebar_rows(snap: &Snapshot, state: &TuiState) -> Vec<Sideb
                 rows.push(SidebarRow {
                     label: format!("  {sess_prefix} {}", sess.label),
                     indicator: TabIndicator::None,
+                    program: None,
                     active: is_active_sess && snap.tabs.is_empty(),
                     action: SidebarAction::SelectSession(sess.id.clone()),
                 });
@@ -492,6 +567,7 @@ pub(crate) fn build_sidebar_rows(snap: &Snapshot, state: &TuiState) -> Vec<Sideb
                         rows.push(SidebarRow {
                             label: format!("    {}:{}", idx + 1, tab.label),
                             indicator: tab.indicator,
+                            program: tab.program.clone(),
                             active: tab.active,
                             action: SidebarAction::SelectTab {
                                 session: sess.id.clone(),
@@ -525,7 +601,22 @@ fn render_sidebar(f: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect) 
             } else {
                 Style::default().fg(theme.ink)
             };
-            ListItem::new(format!("{}{}", row.label, suffix)).style(style)
+            let mut spans = vec![Span::styled(row.label.as_str(), style)];
+            if let Some(tag) = format_tab_program_tag(&row.label, row.program.as_deref(), true) {
+                let tag_color = if row.program.as_deref().is_some_and(is_agent_program) {
+                    theme.live
+                } else {
+                    theme.muted
+                };
+                spans.push(Span::styled(
+                    format!(" {tag}"),
+                    Style::default().fg(tag_color),
+                ));
+            }
+            if !suffix.is_empty() {
+                spans.push(Span::styled(suffix, style));
+            }
+            ListItem::new(Line::from(spans))
         })
         .collect();
 
@@ -633,5 +724,27 @@ pub(crate) fn activate_sidebar_row(
                 payload: json!({"session_id": session, "window_id": window}),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_tab_program_tag, is_agent_program};
+
+    #[test]
+    fn tab_program_tag_hides_shells_in_tabbar_and_dedups_matching_labels() {
+        assert_eq!(
+            format_tab_program_tag("~/repo", Some("agy"), false).as_deref(),
+            Some("[agy]")
+        );
+        assert_eq!(format_tab_program_tag("~/repo", Some("pwsh"), false), None);
+        assert_eq!(
+            format_tab_program_tag("    1:~/repo", Some("pwsh"), true).as_deref(),
+            Some("[pwsh]")
+        );
+        assert_eq!(format_tab_program_tag("agy", Some("agy"), false), None);
+        assert_eq!(format_tab_program_tag("    1:agy", Some("agy"), true), None);
+        assert!(is_agent_program("agy"));
+        assert!(!is_agent_program("nvim"));
     }
 }

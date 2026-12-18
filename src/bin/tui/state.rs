@@ -315,6 +315,7 @@ pub(crate) enum SidebarAction {
 pub(crate) struct SidebarRow {
     pub(crate) label: String,
     pub(crate) indicator: TabIndicator,
+    pub(crate) program: Option<String>,
     pub(crate) active: bool,
     pub(crate) action: SidebarAction,
 }
