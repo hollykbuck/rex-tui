@@ -1540,23 +1540,23 @@ pub(crate) fn send_key_to_focused(host: &HostConnection, snap: &Snapshot, key: K
 }
 
 fn crossterm_key_payload(key: KeyEvent) -> Option<serde_json::Value> {
-    let (name, text) = match key.code {
-        KeyCode::Enter => ("enter".to_owned(), "\n".to_owned()),
-        KeyCode::Tab => ("tab".to_owned(), "\t".to_owned()),
-        KeyCode::BackTab => ("tab".to_owned(), String::new()),
-        KeyCode::Backspace => ("backspace".to_owned(), String::new()),
-        KeyCode::Delete => ("delete".to_owned(), String::new()),
-        KeyCode::Esc => ("escape".to_owned(), String::new()),
-        KeyCode::Left => ("arrow_left".to_owned(), String::new()),
-        KeyCode::Right => ("arrow_right".to_owned(), String::new()),
-        KeyCode::Up => ("arrow_up".to_owned(), String::new()),
-        KeyCode::Down => ("arrow_down".to_owned(), String::new()),
-        KeyCode::Home => ("home".to_owned(), String::new()),
-        KeyCode::End => ("end".to_owned(), String::new()),
-        KeyCode::PageUp => ("page_up".to_owned(), String::new()),
-        KeyCode::PageDown => ("page_down".to_owned(), String::new()),
-        KeyCode::Insert => ("insert".to_owned(), String::new()),
-        KeyCode::F(n) => (format!("f{n}"), String::new()),
+    let (name, text, unshifted) = match key.code {
+        KeyCode::Enter => ("enter".to_owned(), "\n".to_owned(), 0u32),
+        KeyCode::Tab => ("tab".to_owned(), "\t".to_owned(), 0u32),
+        KeyCode::BackTab => ("tab".to_owned(), String::new(), 0u32),
+        KeyCode::Backspace => ("backspace".to_owned(), String::new(), 0u32),
+        KeyCode::Delete => ("delete".to_owned(), String::new(), 0u32),
+        KeyCode::Esc => ("escape".to_owned(), String::new(), 0u32),
+        KeyCode::Left => ("arrow_left".to_owned(), String::new(), 0u32),
+        KeyCode::Right => ("arrow_right".to_owned(), String::new(), 0u32),
+        KeyCode::Up => ("arrow_up".to_owned(), String::new(), 0u32),
+        KeyCode::Down => ("arrow_down".to_owned(), String::new(), 0u32),
+        KeyCode::Home => ("home".to_owned(), String::new(), 0u32),
+        KeyCode::End => ("end".to_owned(), String::new(), 0u32),
+        KeyCode::PageUp => ("page_up".to_owned(), String::new(), 0u32),
+        KeyCode::PageDown => ("page_down".to_owned(), String::new(), 0u32),
+        KeyCode::Insert => ("insert".to_owned(), String::new(), 0u32),
+        KeyCode::F(n) => (format!("f{n}"), String::new(), 0u32),
         KeyCode::Char(c) => {
             let name = char_key_name(c)?;
             let plain = !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER);
@@ -1565,7 +1565,7 @@ fn crossterm_key_payload(key: KeyEvent) -> Option<serde_json::Value> {
             } else {
                 String::new()
             };
-            (name, text)
+            (name, text, c.to_ascii_lowercase() as u32)
         }
         _ => return None,
     };
@@ -1585,13 +1585,23 @@ fn crossterm_key_payload(key: KeyEvent) -> Option<serde_json::Value> {
     } else {
         text
     };
+    let consumed_mods = if matches!(key.code, KeyCode::Char(_))
+        && mods.contains(KeyModifiers::SHIFT)
+        && !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+    {
+        "shift"
+    } else {
+        ""
+    };
 
     Some(json!({
         "key": name,
         "mods": mods_string(mods),
+        "consumed_mods": consumed_mods,
         "text": text,
-        "action": action,
+        "unshifted_codepoint": unshifted,
         "composing": false,
+        "action": action,
     }))
 }
 
@@ -2233,7 +2243,9 @@ mod tests {
         let p = crossterm_key_payload(ev).expect("payload");
         assert_eq!(p["key"], "key_d");
         assert_eq!(p["mods"], "ctrl");
+        assert_eq!(p["consumed_mods"], "");
         assert_eq!(p["text"], "");
+        assert_eq!(p["unshifted_codepoint"], 'd' as u32);
     }
 
     #[test]
