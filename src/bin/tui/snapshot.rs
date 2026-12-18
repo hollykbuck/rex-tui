@@ -445,10 +445,15 @@ pub(crate) fn normalize_program_name(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let stripped = if trimmed.len() > 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".exe") {
-        &trimmed[..trimmed.len() - 4]
+    let basename = trimmed
+        .rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .unwrap_or(trimmed);
+    let stripped = if basename.len() > 4 && basename[basename.len() - 4..].eq_ignore_ascii_case(".exe")
+    {
+        &basename[..basename.len() - 4]
     } else {
-        trimmed
+        basename
     };
     let clean = stripped.trim();
     (!clean.is_empty()).then(|| clean.to_owned())
@@ -503,6 +508,11 @@ mod tests {
     fn normalize_program_strips_exe_and_whitespace() {
         assert_eq!(normalize_program_name("  agy.EXE ").as_deref(), Some("agy"));
         assert_eq!(normalize_program_name("pwsh.exe").as_deref(), Some("pwsh"));
+        assert_eq!(
+            normalize_program_name(r"C:\Program Files\PowerShell\7\pwsh.exe").as_deref(),
+            Some("pwsh")
+        );
+        assert_eq!(normalize_program_name("/usr/bin/nvim").as_deref(), Some("nvim"));
         assert_eq!(normalize_program_name("   "), None);
     }
 }
