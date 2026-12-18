@@ -159,12 +159,16 @@ pub(crate) fn handle_key(
         return;
     }
 
-    if key.code == state.prefix.code && key.modifiers == state.prefix.modifiers {
+    if is_prefix_key(&state.prefix, key) {
         state.prefix_active = true;
         return;
     }
 
     send_key_to_focused(host, snap, key);
+}
+
+fn is_prefix_key(prefix: &crate::state::PrefixKey, key: KeyEvent) -> bool {
+    key.code == prefix.code && key.modifiers == prefix.modifiers
 }
 
 fn handle_tab_menu_key(
@@ -1045,7 +1049,7 @@ fn handle_sidebar_key(
     state: &mut TuiState,
     key: KeyEvent,
 ) {
-    if key.code == state.prefix.code && key.modifiers == state.prefix.modifiers {
+    if is_prefix_key(&state.prefix, key) {
         state.prefix_active = true;
         return;
     }
@@ -1107,6 +1111,11 @@ fn handle_prefix_key(
     state: &mut TuiState,
     key: KeyEvent,
 ) {
+    if is_prefix_key(&state.prefix, key) {
+        send_key_to_focused(host, snap, key);
+        return;
+    }
+
     match key.code {
         KeyCode::Char('q') => {
             state.should_quit = true;
@@ -2395,5 +2404,18 @@ mod tests {
         assert_eq!(p["key"], "key_d");
         assert_eq!(p["mods"], "");
         assert_eq!(p["text"], "d");
+    }
+
+    #[test]
+    fn prefix_key_requires_exact_modifiers() {
+        let prefix = crate::state::PrefixKey::default();
+        assert!(is_prefix_key(
+            &prefix,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)
+        ));
+        assert!(!is_prefix_key(
+            &prefix,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE)
+        ));
     }
 }
