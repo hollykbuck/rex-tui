@@ -46,6 +46,47 @@ pub(crate) fn format_status_endpoint(endpoint: &str) -> String {
     truncate_display_width(endpoint, 36)
 }
 
+pub(crate) fn fish_shorten_path(input: &str) -> String {
+    let trimmed = input.trim();
+    let bytes = trimmed.as_bytes();
+    let (prefix, sep, rest) = if trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        ("~", bytes[1] as char, &trimmed[2..])
+    } else if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        (&trimmed[..2], bytes[2] as char, &trimmed[3..])
+    } else if trimmed.starts_with('/') {
+        ("", '/', &trimmed[1..])
+    } else {
+        return input.to_owned();
+    };
+
+    let segments: Vec<&str> = rest.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    if segments.len() <= 1 {
+        return input.to_owned();
+    }
+
+    let mut out = String::with_capacity(trimmed.len());
+    out.push_str(prefix);
+    for seg in &segments[..segments.len() - 1] {
+        out.push(sep);
+        let mut chars = seg.chars();
+        if let Some(first) = chars.next() {
+            out.push(first);
+            if first == '.'
+                && let Some(second) = chars.next()
+            {
+                out.push(second);
+            }
+        }
+    }
+    out.push(sep);
+    out.push_str(segments[segments.len() - 1]);
+    out
+}
+
 pub(crate) fn truncate_display_width(text: &str, max_width: usize) -> String {
     if Span::raw(text).width() <= max_width {
         return text.to_string();
@@ -138,5 +179,20 @@ mod tests {
         let t = truncate_display_width(s, 5);
         assert!(Span::raw(&t).width() <= 5);
         assert_eq!(t, "你好…");
+    }
+
+    #[test]
+    fn fish_shorten_path_compacts_intermediate_dirs() {
+        assert_eq!(
+            fish_shorten_path("~/code/github.com/hollykbuck/herdr"),
+            "~/c/g/h/herdr"
+        );
+        assert_eq!(
+            fish_shorten_path(r"C:\Users\dingle\code\github.com\hollykbuck\herdr"),
+            r"C:\U\d\c\g\h\herdr"
+        );
+        assert_eq!(fish_shorten_path("/home/user/.config/nvim"), "/h/u/.c/nvim");
+        assert_eq!(fish_shorten_path("~/herdr"), "~/herdr");
+        assert_eq!(fish_shorten_path("claude"), "claude");
     }
 }

@@ -470,11 +470,12 @@ fn render_status_bar(
             tab.indicator
         };
         let suffix = tab_indicator_suffix(eff_ind);
-        let prog_tag = format_tab_program_tag(&tab.label, tab.program.as_deref(), false);
+        let tab_label = crate::ui::truncate_display_width(&tab.label, 24);
+        let prog_tag = format_tab_program_tag(&tab_label, tab.program.as_deref(), false);
         let pill_text = if let Some(tag) = &prog_tag {
-            format!(" {}:{} {}{} ", i + 1, tab.label, tag, suffix)
+            format!(" {}:{} {}{} ", i + 1, tab_label, tag, suffix)
         } else {
-            format!(" {}:{}{} ", i + 1, tab.label, suffix)
+            format!(" {}:{}{} ", i + 1, tab_label, suffix)
         };
         let pill = Span::styled(pill_text, style);
         let pill_x = area.x + spans.iter().map(|s| s.width()).sum::<usize>() as u16;

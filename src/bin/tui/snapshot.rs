@@ -15,7 +15,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use crate::{
     state::{HostEntry, TuiState},
-    ui::qr_half_block_lines,
+    ui::{fish_shorten_path, qr_half_block_lines},
 };
 
 #[derive(Clone)]
@@ -485,7 +485,7 @@ fn tab_display_label(
     }
     let focused = focused_block_id_of(window);
     if let Some(title) = focused.and_then(|b| model.shown_title(b, generated)) {
-        return title.into_owned();
+        return fish_shorten_path(title.as_ref());
     }
     window
         .label
