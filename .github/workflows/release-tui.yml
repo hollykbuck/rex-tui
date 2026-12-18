@@ -1,0 +1,108 @@
+name: Release rex-tui
+
+on:
+  push:
+    tags:
+      - "tui-v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            bin_name: rex-tui
+            archive_ext: tar.gz
+          - os: windows-latest
+            target: windows-x86_64
+            bin_name: rex-tui.exe
+            archive_ext: zip
+          - os: macos-latest
+            target: macos-arm64
+            bin_name: rex-tui
+            archive_ext: tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: tui-${{ matrix.target }}
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+
+      - name: Cache Zig packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/zig-global-cache/p
+          key: zig-tui-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'mise.toml') }}
+          restore-keys: zig-tui-${{ matrix.target }}-
+
+      - name: Test rex-tui
+        env:
+          ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
+        run: cargo test --locked --no-default-features --features tui --bin rex-tui
+
+      - name: Build release rex-tui
+        env:
+          ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
+          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: cargo build --locked --release --no-default-features --features tui --bin rex-tui
+
+      - name: Package (tar.gz)
+        if: matrix.archive_ext == 'tar.gz'
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/release/${{ matrix.bin_name }}" dist/
+          tar -C dist -czf "rex-tui-${{ matrix.target }}.tar.gz" "${{ matrix.bin_name }}"
+
+      - name: Package (zip)
+        if: matrix.archive_ext == 'zip'
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "target/release/${{ matrix.bin_name }}" -DestinationPath "rex-tui-${{ matrix.target }}.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rex-tui-${{ matrix.target }}
+          path: rex-tui-${{ matrix.target }}.${{ matrix.archive_ext }}
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/tui-v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        shell: bash
+        run: |
+          cd dist
+          sha256sum rex-tui-* > SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
