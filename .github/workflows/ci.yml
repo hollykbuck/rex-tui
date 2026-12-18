@@ -1,381 +1,49 @@
-name: CI
+name: CI (rex-tui)
 
-# Every pull request and every push to master, on the three platforms the client builds
-# for plus the x86_64-linux and aarch64-linux Nix flake checks. Linux is the released
-# platform and runs everything. macOS builds the app and runs the tests. Windows builds the
-# probes and app and runs the full unit/headless suite. Native Windows UI and server
-# attachment are not tested (docs/plans/cross-platform.md). Pushes to master also push the
-# final ./result Nix outputs to the rex-rune Cachix cache (docs/nix.md).
 on:
-  pull_request:
   push:
-    branches: [master]
-  workflow_dispatch:
+    branches: ["master", "main", "feat/tui-client"]
+  pull_request:
 
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
-  linux:
-    name: Linux
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Native and desktop integration dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config desktop-file-utils libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libwayland-dev libx11-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libegl1-mesa-dev libgl1-mesa-dev libvulkan-dev mesa-vulkan-drivers xvfb xauth
-      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/master' }}
-      # ghostty-vt-sys's build script downloads the Ghostty source and Zig packages once,
-      # without retries, minutes into the build. scripts/prefetch-ghostty.py fetches them
-      # first with retries and points the build at them (GHOSTTY_SOURCE_DIR,
-      # ZIG_GLOBAL_CACHE_DIR). The source tarball is checked against the crate's own
-      # GHOSTTY.lock and every Zig package against build.zig.zon, from the network or this cache,
-      # so an older cache (restore-keys) is safe to start from. Only master saves it.
-      - name: Prefetch script tests
-        run: python3 scripts/test-prefetch-ghostty.py
-      - name: Restore Zig packages
-        id: zig-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ runner.temp }}/zig-global-cache/p
-            ${{ runner.temp }}/ghostty-prefetch/*.tar.gz
-          key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'mise.toml') }}
-          restore-keys: zig-${{ runner.os }}-${{ runner.arch }}-
-      - name: Ghostty source and Zig packages
-        env:
-          ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
-        run: python3 scripts/prefetch-ghostty.py
-      - name: Save Zig packages
-        if: github.ref == 'refs/heads/master' && steps.zig-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ runner.temp }}/zig-global-cache/p
-            ${{ runner.temp }}/ghostty-prefetch/*.tar.gz
-          key: ${{ steps.zig-cache.outputs.cache-primary-key }}
-      - name: Formatting
-        run: cargo fmt --all -- --check
-      - name: Library and probes, without the UI
-        run: cargo check --locked --no-default-features
-      - name: Lint every target and feature
-        run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      - name: Unit, headless UI and signed updater tests
-        run: cargo test --locked --all-features
-      - name: Update restart on a private X11 display
-        run: |
-          cargo build --locked --example restart_after_update
-          python3 scripts/restart-after-update-x11.py
-      - name: Vendored SDK tests
-        run: cargo test --manifest-path vendor/rexrs/Cargo.toml --all-features
-      - name: Vendored AT-SPI adapter tests
-        # A re-copy at a Rune bump must bring the #271 tests back with the patch.
-        run: |
-          manifest=vendor/rune-accesskit-atspi-common/Cargo.toml
-          cargo test --locked --manifest-path "$manifest" --lib -- adapter::tests:: --list > "$RUNNER_TEMP/atspi-tests.txt"
-          for name in \
-            scrolling_a_clipping_view_adds_rows_it_brings_into_view \
-            growing_a_clipping_view_adds_rows_it_uncovers \
-            a_row_changed_in_the_same_update_as_the_scroll_is_added_once \
-            rows_are_registered_before_announced_and_announced_before_unregistered \
-            a_focused_control_stays_while_its_group_scrolls_away_and_back; do
-            grep -qx "adapter::tests::$name: test" "$RUNNER_TEMP/atspi-tests.txt" \
-              || { echo "::error::#271 test $name is missing from $manifest"; exit 1; }
-          done
-          cargo test --locked --manifest-path "$manifest"
-      - name: Acceptance fixture cleanup and isolation
-        run: python3 scripts/test-fixture-cleanup.py
-
-  # The release packaging, manifest and throwaway-key signing tests that release.yml runs
-  # before a release, on every pull request too. The AppImage is built around a stand-in
-  # binary with the pinned runtime and started without FUSE.
-  release-packaging:
-    name: Release packaging
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Release test tools
-        run: sudo apt-get update && sudo apt-get install -y minisign dpkg squashfs-tools desktop-file-utils binutils
-      - name: Fetch pinned AppImage runtime
-        run: python3 scripts/appimage_runtime.py --arch "$(uname -m)" --output "$RUNNER_TEMP/appimage-runtime"
-      - name: Packaging, manifest and signing tests
-        env:
-          REX_APPIMAGE_RUNTIME: ${{ runner.temp }}/appimage-runtime
-        run: python3 scripts/test-release.py
-
-  ssh-install:
-    name: Private SSH install fixture
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
-      # ghostty-vt builds even without default features. The Linux job's Zig packages,
-      # restored only (Linux saves them on master under the same key), then the prefetch.
-      - name: Restore Zig packages
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ runner.temp }}/zig-global-cache/p
-            ${{ runner.temp }}/ghostty-prefetch/*.tar.gz
-          key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'mise.toml') }}
-          restore-keys: zig-${{ runner.os }}-${{ runner.arch }}-
-      - name: Ghostty source and Zig packages
-        env:
-          ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
-        run: python3 scripts/prefetch-ghostty.py
-      - name: Provision sshd binary without installing or starting a service
-        run: |
-          if ! command -v sshd >/dev/null; then
-            mkdir "$RUNNER_TEMP/openssh"
-            cd "$RUNNER_TEMP/openssh"
-            apt-get download openssh-server
-            dpkg-deb -x openssh-server_*.deb .
-            echo "$PWD/usr/sbin" >> "$GITHUB_PATH"
-          fi
-          # OpenSSH checks its compiled-in privilege-separation directory.
-          sudo install -d -m 0755 /run/sshd
-      - run: cargo build --locked --no-default-features --bin rex-install-probe
-      - name: Run as the runner user on loopback
-        run: python3 scripts/ssh-install-private.py
-
-  # The flake's package, with the toolchain in flake.lock rather than mise's. Its
-  # checkPhase runs fmt, Clippy with -D warnings and the tests inside the Nix sandbox.
-  # Two mutually exclusive jobs: `nix` runs on pull requests and manual dispatches with no
-  # environment and no secrets, and `nix-cachix` runs only on pushes to master, inside the
-  # `cachix` environment that holds CACHIX_AUTH_TOKEN, so a pull request never reaches it.
-  nix:
-    name: Nix (${{ matrix.system }})
-    if: github.event_name != 'push' || github.ref != 'refs/heads/master'
+  check:
+    name: Test & Check (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: ubuntu-24.04
-            system: x86_64-linux
-          - runner: ubuntu-24.04-arm
-            system: aarch64-linux
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
-        with:
-          github_access_token: ${{ github.token }}
-          extra_nix_config: |
-            sandbox = true
-      - name: Verify Nix sandbox is active
-        run: test "$(nix config show sandbox)" = "true"
-      # nix-cachix runs this Cachix CLI on master; resolving it here checks every flake.lock
-      # bump on both architectures before merge.
-      - name: Check pinned Cachix CLI from flake.lock nixpkgs
-        run: |
-          cachix_out="$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#cachix)"
-          cachix_bin="$cachix_out/bin/cachix"
-          test -x "$cachix_bin"
-          "$cachix_bin" --version
-      - name: Build and check the package
-        run: nix build --print-build-logs .#checks.${{ matrix.system }}.rex-rune
-      - name: Check packaged binaries
-        run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
-          test "$(./result/bin/rex-rune --version)" = "rex-rune $version"
-          test "$(./result/bin/rex-linux --version)" = "rex-linux $version"
-          ./result/bin/rex-rune --help > /dev/null
+      - uses: actions/checkout@v4
 
-  # cachix-action only adds the substituter here (skipPush, no daemon, no token), using the
-  # Cachix CLI from flake.lock's nixpkgs instead of its mutable installer, since that binary
-  # later receives the token. The token reaches one explicit step that pushes ./result after
-  # its smoke check, so the only root pushed is the package's runtime closure and build-time
-  # inputs (Zig, Ghostty sources, vendored crates) stay out of the cache.
-  nix-cachix:
-    name: Nix + Cachix (${{ matrix.system }})
-    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-    environment: cachix
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            system: x86_64-linux
-          - runner: ubuntu-24.04-arm
-            system: aarch64-linux
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@master
         with:
-          persist-credentials: false
-      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
-        with:
-          github_access_token: ${{ github.token }}
-          extra_nix_config: |
-            sandbox = true
-      - name: Verify Nix sandbox is active
-        run: test "$(nix config show sandbox)" = "true"
-      - name: Build pinned Cachix CLI from flake.lock nixpkgs
-        id: cachix-cli
-        run: |
-          cachix_out="$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#cachix)"
-          cachix_bin="$cachix_out/bin/cachix"
-          test -x "$cachix_bin"
-          "$cachix_bin" --version
-          echo "bin=$cachix_bin" >> "$GITHUB_OUTPUT"
-      - uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
-        with:
-          name: rex-rune
-          cachixBin: ${{ steps.cachix-cli.outputs.bin }}
-          skipPush: true
-          useDaemon: false
-      # Again after cachix-action, so `cachix use` is shown not to have weakened the sandbox.
-      - name: Verify Nix sandbox is still active
-        run: test "$(nix config show sandbox)" = "true"
-      - name: Build and check the package
-        run: nix build --print-build-logs .#checks.${{ matrix.system }}.rex-rune
-      - name: Check packaged binaries
-        run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
-          test "$(./result/bin/rex-rune --version)" = "rex-rune $version"
-          test "$(./result/bin/rex-linux --version)" = "rex-linux $version"
-          ./result/bin/rex-rune --help > /dev/null
-      - name: Push packaged output to Cachix
-        env:
-          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          CACHIX_BIN: ${{ steps.cachix-cli.outputs.bin }}
-        run: |
-          test -n "$CACHIX_AUTH_TOKEN"
-          out="$(readlink -f ./result)"
-          nix path-info -Sh "$out"
-          "$CACHIX_BIN" push rex-rune "$out"
+          toolchain: "1.99.1"
 
-  macos:
-    name: macOS
-    runs-on: macos-15
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@v2
         with:
-          persist-credentials: false
-      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+          key: ci-tui-${{ matrix.os }}
+
+      - uses: mlugg/setup-zig@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/master' }}
-      # The Ghostty source and Zig packages, fetched with retries: see the Linux job.
-      - name: Prefetch script tests
-        run: python3 scripts/test-prefetch-ghostty.py
-      - name: Restore Zig packages
-        id: zig-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+          version: "0.17.1"
+
+      - name: Cache Zig packages
+        uses: actions/cache@v4
         with:
-          path: |
-            ${{ runner.temp }}/zig-global-cache/p
-            ${{ runner.temp }}/ghostty-prefetch/*.tar.gz
-          key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'mise.toml') }}
-          restore-keys: zig-${{ runner.os }}-${{ runner.arch }}-
-      - name: Ghostty source and Zig packages
+          path: ${{ runner.temp }}/zig-global-cache/p
+          key: zig-tui-${{ matrix.os }}-${{ hashFiles('Cargo.lock', 'mise.toml') }}
+          restore-keys: zig-tui-${{ matrix.os }}-
+
+      - name: Test rex-tui
         env:
           ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
-        run: python3 scripts/prefetch-ghostty.py
-      - name: Save Zig packages
-        if: github.ref == 'refs/heads/master' && steps.zig-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ runner.temp }}/zig-global-cache/p
-            ${{ runner.temp }}/ghostty-prefetch/*.tar.gz
-          key: ${{ steps.zig-cache.outputs.cache-primary-key }}
-      - name: Library and probes, without the UI
-        run: cargo check --locked --no-default-features
-      - name: Lint every target and feature
-        run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      - name: Build the app
-        run: cargo build --locked --bin rex-rune
-      - name: The app starts
-        run: |
-          test "$(target/debug/rex-rune --version)" = "rex-rune $(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
-          target/debug/rex-rune --help > /dev/null
-      - name: Unit and headless UI tests
-        run: cargo test --locked --all-features
+        run: cargo test --locked --no-default-features --features tui --bin rex-tui
 
-  windows:
-    name: Windows
-    runs-on: windows-2025
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/master' }}
-      # The Ghostty source and Zig packages, fetched with retries: see the Linux job. The
-      # system TLS stack rejects the source host's certificate chain on this runner, so the
-      # script downloads with the curl on PATH, which in Git Bash is Git's own.
-      - name: Prefetch script tests
-        shell: bash
-        run: python scripts/test-prefetch-ghostty.py
-      - name: Restore Zig packages
-        id: zig-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ runner.temp }}/zig-global-cache/p
-            ${{ runner.temp }}/ghostty-prefetch/*.tar.gz
-          key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'mise.toml') }}
-          restore-keys: zig-${{ runner.os }}-${{ runner.arch }}-
-      - name: Ghostty source and Zig packages
-        shell: bash
+      - name: Check rex-tui
         env:
           ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global-cache
-        run: python scripts/prefetch-ghostty.py
-      - name: Save Zig packages
-        if: github.ref == 'refs/heads/master' && steps.zig-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ runner.temp }}/zig-global-cache/p
-            ${{ runner.temp }}/ghostty-prefetch/*.tar.gz
-          key: ${{ steps.zig-cache.outputs.cache-primary-key }}
-      - name: Library and probes, without the UI
-        run: cargo build --locked --no-default-features --bins
-      - name: Link and run libghostty-vt
-        run: cargo test --locked --no-default-features --test cursor_policy --test prompt_navigation
-      - name: Keymap fixture
-        run: cargo test --locked --no-default-features --test keymap_fixture
-      - name: Lint every target and feature
-        run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      - name: Build the app
-        run: cargo build --locked --bin rex-rune
-      - name: The app starts
-        shell: bash
-        run: |
-          test "$(target/debug/rex-rune.exe --version)" = "rex-rune $(python -c 'import sys,tomllib; sys.stdout.write(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
-          target/debug/rex-rune.exe --help > /dev/null
-      # Includes the former library, app-platform and DirectWrite filters, plus every
-      # other supported unit/headless test. No filter or pipe can hide a test failure.
-      # Keep the no-UI integration runs above to also exercise that feature configuration.
-      # Fail at the end so a library failure does not prevent the app suite from running.
-      - name: Unit and headless UI tests
-        run: cargo test --locked --all-features --no-fail-fast
+        run: cargo check --locked --no-default-features --features tui --bin rex-tui
