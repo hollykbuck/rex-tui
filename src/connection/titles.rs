@@ -71,10 +71,23 @@ impl Place {
     }
 }
 
+fn clean_program_name(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let base = trimmed
+        .rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .unwrap_or(trimmed);
+    if base.len() > 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe") {
+        &base[..base.len() - 4]
+    } else {
+        base
+    }
+}
+
 /// Whether a program of this name is a shell, whose titles a generated one replaces.
 fn is_shell(name: &str) -> bool {
     matches!(
-        name,
+        clean_program_name(name).to_ascii_lowercase().as_str(),
         "sh" | "bash"
             | "zsh"
             | "fish"
@@ -88,6 +101,8 @@ fn is_shell(name: &str) -> bool {
             | "xonsh"
             | "elvish"
             | "pwsh"
+            | "powershell"
+            | "cmd"
     )
 }
 
@@ -157,10 +172,12 @@ impl HostModel {
     /// The block's foreground program and its directory, such as `vim - ~/rex`; the program
     /// alone while the server can't read a directory. None while it names no program.
     pub fn generated_title(&self, block: &str) -> Option<String> {
-        let program = self.programs.get(block)?;
+        let raw = self.programs.get(block)?;
+        let clean = clean_program_name(raw);
+        let program = if clean.is_empty() { raw.as_str() } else { clean };
         Some(match self.directory_of(block) {
             Some(dir) => format!("{program} - {dir}"),
-            None => program.clone(),
+            None => program.to_owned(),
         })
     }
 
@@ -399,6 +416,25 @@ mod tests {
         assert!(super::is_abs_path(r"C:\Users\u"));
         assert!(super::is_abs_path(r"\\server\share\dir"));
         assert!(!super::is_abs_path("relative\\dir"));
+
+        let mut win_model = HostModel::default();
+        let pwsh = json!({
+            "pid": 39588,
+            "name": "pwsh.exe",
+            "path": r"C:\Program Files\PowerShell\7\pwsh.exe",
+            "cwd": r"C:\Users\u",
+        });
+        let win_proc = json!({"home": r"C:\Users\u", "child": pwsh, "foreground": pwsh});
+        win_model.apply_block_event(SESSION, "b".into(), parse_process(&win_proc));
+        win_model.apply_block_event(
+            SESSION,
+            "b".into(),
+            parse_title(&json!({
+                "title": r"C:\Program Files\PowerShell\7\pwsh.exe",
+                "owner": {"pid": 39588, "name": "pwsh.exe"},
+            })),
+        );
+        assert_eq!(win_model.shown_title("b", true).as_deref(), Some("pwsh - ~"));
         assert_eq!(directory("/home/u/rex", None), "/home/u/rex");
         assert_eq!(
             directory("/", Some("/")),
