@@ -1,6 +1,7 @@
 //! Terminal UI client for Rex servers.
 mod input;
 mod modals;
+mod notifications;
 mod render;
 mod snapshot;
 mod state;
@@ -36,10 +37,11 @@ use std::{
 
 use crate::{
     input::{copy_to_clipboard_osc52, handle_key, handle_mouse, send_key_to_focused, sync_terminal_chrome},
+    notifications::process_notifications,
     render::{build_sidebar_rows, render},
     snapshot::{capture_snapshot, compute_layout, sync_pane_sizes},
     state::{
-        Args, CliCommand, TuiConfig, TuiState, build_base_hosts, parse_prefix_spec,
+        Args, CliCommand, ToastLevel, TuiConfig, TuiState, build_base_hosts, parse_prefix_spec,
         resolve_initial_host,
     },
     theme::resolve_set_theme,
@@ -266,7 +268,10 @@ fn run_loop(
             state.host_switcher = None;
             state.settings_modal = None;
             state.help_open = false;
-            state.copy_notice = Some(format!("Switched to {}", target.label));
+            state.prev_tab_indicators.clear();
+            let msg = format!("Switched to {}", target.label);
+            state.push_toast("Host Switched", msg.clone(), ToastLevel::Info);
+            state.copy_notice = Some(msg);
         }
 
         while host.wake.try_recv().is_ok() {}
@@ -303,8 +308,11 @@ fn run_loop(
 
         for yanked in &snap.yanked_texts {
             copy_to_clipboard_osc52(yanked);
-            state.copy_notice = Some(format!("Copied {} chars", yanked.chars().count()));
+            let msg = format!("Copied {} chars", yanked.chars().count());
+            state.push_toast("Clipboard", msg.clone(), ToastLevel::Success);
+            state.copy_notice = Some(msg);
         }
+        process_notifications(&snap, state);
         if let Some(cm) = &state.copy_mode
             && snap
                 .panes

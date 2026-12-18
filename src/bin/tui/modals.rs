@@ -552,6 +552,71 @@ pub(crate) fn settings_rows(state: &TuiState) -> Vec<(&'static str, String, &'st
             terminal_theme_label(&state.settings.terminal_theme),
             "workspace.json",
         ),
+        (
+            "Toast Delivery",
+            state.tui_config.toast_delivery.label().to_string(),
+            "tui.json",
+        ),
+        (
+            "Toast Position",
+            state.tui_config.toast_position.label().to_string(),
+            "tui.json",
+        ),
+        (
+            "Toast Duration",
+            format!("{}s", state.tui_config.toast_seconds),
+            "tui.json",
+        ),
+        (
+            "Sound Mode",
+            state.tui_config.sound_mode.label().to_string(),
+            "tui.json",
+        ),
+        (
+            "Play Sounds",
+            if state.settings.notifications.play_sounds { "on" } else { "off" }.into(),
+            "workspace.json",
+        ),
+        (
+            "System Notifications",
+            if state.settings.notifications.system_notifications { "on" } else { "off" }.into(),
+            "workspace.json",
+        ),
+        (
+            "Show in Tabs",
+            if state.settings.notifications.show_in_tabs { "on" } else { "off" }.into(),
+            "workspace.json",
+        ),
+        (
+            "Show Working in Tabs",
+            if state.settings.notifications.show_working_in_tabs { "on" } else { "off" }.into(),
+            "workspace.json",
+        ),
+        (
+            "Notify Done",
+            if state.settings.notifications.done { "on" } else { "off" }.into(),
+            "workspace.json",
+        ),
+        (
+            "Notify Blocked",
+            if state.settings.notifications.blocked { "on" } else { "off" }.into(),
+            "workspace.json",
+        ),
+        (
+            "Notify Error",
+            if state.settings.notifications.error { "on" } else { "off" }.into(),
+            "workspace.json",
+        ),
+        (
+            "Notify Working",
+            if state.settings.notifications.working { "on" } else { "off" }.into(),
+            "workspace.json",
+        ),
+        (
+            "Program Messages",
+            if state.settings.notifications.program_messages { "on" } else { "off" }.into(),
+            "workspace.json",
+        ),
     ]
 }
 

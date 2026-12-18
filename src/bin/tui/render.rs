@@ -18,6 +18,7 @@ use crate::{
         render_close_confirm, render_help_modal, render_host_switcher, render_server_panel,
         render_session_picker, render_settings_modal, render_tab_menu, settings_rows,
     },
+    notifications::render_toasts,
     snapshot::{Snapshot, TabIndicator},
     state::{SidebarAction, SidebarRow, TabHit, TuiState},
     theme::rgb_color,
@@ -137,6 +138,16 @@ pub(crate) fn render(
 
     if let Some(confirm) = &state.confirm_close {
         render_close_confirm(f, confirm, &state.theme, full_area);
+    }
+
+    if state.tui_config.toast_delivery.show_tui() && !state.toasts.is_empty() {
+        render_toasts(
+            f,
+            &state.toasts,
+            state.tui_config.toast_position,
+            &state.theme,
+            full_area,
+        );
     }
 }
 
@@ -371,6 +382,8 @@ fn render_status_bar(
         Style::default().fg(state.theme.ink),
     ));
 
+    let show_in_tabs = state.settings.notifications.show_in_tabs;
+    let show_working = state.settings.notifications.show_working_in_tabs;
     for (i, tab) in snap.tabs.iter().enumerate() {
         let style = if tab.active {
             Style::default()
@@ -382,7 +395,14 @@ fn render_status_bar(
                 .fg(state.theme.muted)
                 .bg(state.theme.sidebar)
         };
-        let suffix = tab_indicator_suffix(tab.indicator);
+        let eff_ind = if !show_in_tabs
+            || (tab.indicator == TabIndicator::Working && !show_working)
+        {
+            TabIndicator::None
+        } else {
+            tab.indicator
+        };
+        let suffix = tab_indicator_suffix(eff_ind);
         let pill = Span::styled(format!(" {}:{}{} ", i + 1, tab.label, suffix), style);
         let pill_x = area.x + spans.iter().map(|s| s.width()).sum::<usize>() as u16;
         let pill_w = pill.width() as u16;
@@ -397,8 +417,8 @@ fn render_status_bar(
             });
         }
         spans.push(pill);
-        if !tab.active && tab.indicator != TabIndicator::None {
-            let dot_color = match tab.indicator {
+        if !tab.active && eff_ind != TabIndicator::None {
+            let dot_color = match eff_ind {
                 TabIndicator::Blocked | TabIndicator::Error => state.theme.danger,
                 TabIndicator::Working | TabIndicator::Indeterminate => state.theme.warning,
                 TabIndicator::Done => state.theme.live,

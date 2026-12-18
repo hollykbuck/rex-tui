@@ -26,12 +26,14 @@ use serde_json::json;
 use std::io::{self, Write};
 
 use crate::{
-    modals::{ServerAction, execute_tab_menu_action, open_tab_menu, server_panel_items},
+    modals::{
+        ServerAction, execute_tab_menu_action, open_tab_menu, server_panel_items, settings_rows,
+    },
     render::{activate_sidebar_row, set_sidebar_collapsed},
     snapshot::{Snapshot, pane_content_rect},
     state::{
         CloseConfirm, CopyModeState, HostEditState, HostEntry, HostSwitcherState, SearchState,
-        ServerPanelState, SettingsModalState, SidebarAction, TuiHostConfig, TuiState,
+        ServerPanelState, SettingsModalState, SidebarAction, ToastLevel, TuiHostConfig, TuiState,
         host_label_from_endpoint, parse_prefix_spec,
     },
     theme::{
@@ -333,7 +335,10 @@ fn handle_settings_key(host: &HostConnection, state: &mut TuiState, key: KeyEven
         return;
     }
 
-    let row_count = 13usize;
+    let row_count = settings_rows(state).len();
+    let Some(modal) = &mut state.settings_modal else {
+        return;
+    };
     let selected = modal.list.selected().unwrap_or(0);
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') => {
@@ -434,6 +439,78 @@ fn handle_settings_key(host: &HostConnection, state: &mut TuiState, key: KeyEven
                 if let Some(modal) = &mut state.settings_modal {
                     modal.theme_picker = Some(picker);
                 }
+            }
+            13 => {
+                state.tui_config.toast_delivery = state.tui_config.toast_delivery.next();
+                state.save_tui_config();
+                state.push_toast(
+                    "Toast Delivery",
+                    state.tui_config.toast_delivery.label(),
+                    ToastLevel::Info,
+                );
+            }
+            14 => {
+                state.tui_config.toast_position = state.tui_config.toast_position.toggle();
+                state.save_tui_config();
+                state.push_toast(
+                    "Toast Position",
+                    state.tui_config.toast_position.label(),
+                    ToastLevel::Info,
+                );
+            }
+            15 => {
+                state.tui_config.toast_seconds = match state.tui_config.toast_seconds {
+                    2 => 4,
+                    4 => 6,
+                    6 => 8,
+                    _ => 2,
+                };
+                state.save_tui_config();
+            }
+            16 => {
+                state.tui_config.sound_mode = state.tui_config.sound_mode.toggle();
+                state.save_tui_config();
+            }
+            17 => {
+                state.settings.notifications.play_sounds =
+                    !state.settings.notifications.play_sounds;
+                state.save_settings();
+            }
+            18 => {
+                state.settings.notifications.system_notifications =
+                    !state.settings.notifications.system_notifications;
+                state.save_settings();
+            }
+            19 => {
+                state.settings.notifications.show_in_tabs =
+                    !state.settings.notifications.show_in_tabs;
+                state.save_settings();
+            }
+            20 => {
+                state.settings.notifications.show_working_in_tabs =
+                    !state.settings.notifications.show_working_in_tabs;
+                state.save_settings();
+            }
+            21 => {
+                state.settings.notifications.done = !state.settings.notifications.done;
+                state.save_settings();
+            }
+            22 => {
+                state.settings.notifications.blocked = !state.settings.notifications.blocked;
+                state.save_settings();
+            }
+            23 => {
+                state.settings.notifications.error = !state.settings.notifications.error;
+                state.save_settings();
+            }
+            24 => {
+                state.settings.notifications.working = !state.settings.notifications.working;
+                state.save_settings();
+            }
+            25 => {
+                state.settings.notifications.program_messages =
+                    !state.settings.notifications.program_messages;
+                state.save_settings();
             }
             _ => {}
         },

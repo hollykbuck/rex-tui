@@ -5,6 +5,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::{layout::Rect, widgets::ListState};
 use rex_rune::{
     hosts::canonical_endpoint,
+    notify_coord::Coordinator,
     platform,
     settings::Settings,
     terminal::CursorShape,
@@ -14,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -58,6 +60,108 @@ pub(crate) enum CliCommand {
     Ls,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ToastDelivery {
+    Off,
+    #[default]
+    Tui,
+    Terminal,
+    Both,
+}
+
+impl ToastDelivery {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Tui => "tui",
+            Self::Terminal => "terminal",
+            Self::Both => "tui + terminal",
+        }
+    }
+
+    pub(crate) fn show_tui(self) -> bool {
+        matches!(self, Self::Tui | Self::Both)
+    }
+
+    pub(crate) fn send_terminal(self) -> bool {
+        matches!(self, Self::Terminal | Self::Both)
+    }
+
+    pub(crate) fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Tui,
+            Self::Tui => Self::Terminal,
+            Self::Terminal => Self::Both,
+            Self::Both => Self::Off,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ToastPosition {
+    #[default]
+    TopRight,
+    BottomRight,
+}
+
+impl ToastPosition {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::TopRight => "top-right",
+            Self::BottomRight => "bottom-right",
+        }
+    }
+
+    pub(crate) fn toggle(self) -> Self {
+        match self {
+            Self::TopRight => Self::BottomRight,
+            Self::BottomRight => Self::TopRight,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SoundMode {
+    #[default]
+    Bel,
+    Off,
+}
+
+impl SoundMode {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Bel => "terminal bell",
+            Self::Off => "off",
+        }
+    }
+
+    pub(crate) fn toggle(self) -> Self {
+        match self {
+            Self::Bel => Self::Off,
+            Self::Off => Self::Bel,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToastLevel {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ToastItem {
+    pub(crate) title: String,
+    pub(crate) body: String,
+    pub(crate) level: ToastLevel,
+    pub(crate) expires_at: Instant,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct TuiConfig {
@@ -66,6 +170,10 @@ pub(crate) struct TuiConfig {
     pub(crate) scroll_step: usize,
     pub(crate) show_status_bar: bool,
     pub(crate) sidebar_width: u16,
+    pub(crate) toast_delivery: ToastDelivery,
+    pub(crate) toast_position: ToastPosition,
+    pub(crate) toast_seconds: u64,
+    pub(crate) sound_mode: SoundMode,
     pub(crate) hosts: Vec<TuiHostConfig>,
 }
 
@@ -77,6 +185,10 @@ impl Default for TuiConfig {
             scroll_step: 12,
             show_status_bar: true,
             sidebar_width: 26,
+            toast_delivery: ToastDelivery::default(),
+            toast_position: ToastPosition::default(),
+            toast_seconds: 4,
+            sound_mode: SoundMode::default(),
             hosts: Vec::new(),
         }
     }
@@ -256,6 +368,9 @@ pub(crate) struct TuiState {
     pub(crate) next_copy_epoch: u64,
     pub(crate) search: Option<SearchState>,
     pub(crate) copy_notice: Option<String>,
+    pub(crate) toasts: Vec<ToastItem>,
+    pub(crate) notify_coord: Coordinator,
+    pub(crate) prev_tab_indicators: HashMap<String, TabIndicator>,
     pub(crate) last_sizes: HashMap<String, (u16, u16)>,
     pub(crate) last_rects: Vec<(String, Rect)>,
     pub(crate) last_title: String,
@@ -304,6 +419,9 @@ impl TuiState {
             next_copy_epoch: 1,
             search: None,
             copy_notice: None,
+            toasts: Vec::new(),
+            notify_coord: Coordinator::runtime(),
+            prev_tab_indicators: HashMap::new(),
             last_sizes: HashMap::new(),
             last_rects: Vec::new(),
             last_title: String::new(),
@@ -332,6 +450,33 @@ impl TuiState {
         if let Err(err) = self.tui_config.save() {
             self.copy_notice = Some(format!("Save tui.json failed: {err}"));
         }
+    }
+
+    pub(crate) fn push_toast(
+        &mut self,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        level: ToastLevel,
+    ) {
+        if !self.tui_config.toast_delivery.show_tui() {
+            return;
+        }
+        let secs = self.tui_config.toast_seconds.clamp(1, 30);
+        self.toasts.push(ToastItem {
+            title: title.into(),
+            body: body.into(),
+            level,
+            expires_at: Instant::now() + Duration::from_secs(secs),
+        });
+        if self.toasts.len() > 3 {
+            let overflow = self.toasts.len() - 3;
+            self.toasts.drain(0..overflow);
+        }
+    }
+
+    pub(crate) fn prune_toasts(&mut self) {
+        let now = Instant::now();
+        self.toasts.retain(|t| t.expires_at > now);
     }
 
     pub(crate) fn merged_hosts(&self, shared: &[HostEntry]) -> Vec<HostEntry> {

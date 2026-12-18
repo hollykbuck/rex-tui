@@ -3,7 +3,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use rex_rune::{
     connection::{
         Command, HostCommand, HostConnection,
-        activity::{ProgramState, TerminalProgress},
+        activity::{DesktopNotice, ProgramState, TerminalProgress},
         hosts::SharedHostState,
         server_info::ServerInfo,
     },
@@ -80,10 +80,14 @@ pub(crate) struct Snapshot {
     /// Neighbour block IDs in order: [Left, Down, Up, Right].
     pub(crate) neighbours: [Option<String>; 4],
     pub(crate) yanked_texts: Vec<String>,
+    pub(crate) notices: Vec<DesktopNotice>,
+    pub(crate) bells: Vec<(String, String)>,
 }
 
 pub(crate) fn capture_snapshot(host: &HostConnection, body: Rect) -> Snapshot {
-    let model = host.model.lock().expect("host model");
+    let mut model = host.model.lock().expect("host model");
+    let notices = std::mem::take(&mut model.notices);
+    let bells = std::mem::take(&mut model.bells);
     let connected = model.connected;
     let status = model.status.clone();
     let notice = model.notice.clone();
@@ -253,6 +257,8 @@ pub(crate) fn capture_snapshot(host: &HostConnection, body: Rect) -> Snapshot {
         zoomed,
         neighbours,
         yanked_texts,
+        notices,
+        bells,
     }
 }
 
