@@ -3,7 +3,7 @@ name: Release rex-tui
 on:
   push:
     tags:
-      - "tui-v*"
+      - "v*"
   workflow_dispatch:
 
 permissions:
@@ -86,7 +86,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/tui-v')
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
