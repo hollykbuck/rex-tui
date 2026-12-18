@@ -24,6 +24,7 @@ use rex_rune::{
 };
 use serde_json::json;
 use std::io::{self, Write};
+use std::time::{Duration, Instant};
 
 use crate::{
     modals::{
@@ -96,6 +97,13 @@ pub(crate) fn handle_key(
 
     if state.session_picker.is_some() {
         handle_session_picker_key(host, snap, state, key);
+        return;
+    }
+
+    if state.display_panes_until.take().is_some() {
+        if let Some(idx) = pane_index_from_key(key) {
+            focus_pane_by_index(host, snap, idx);
+        }
         return;
     }
 
@@ -1117,8 +1125,13 @@ fn handle_prefix_key(
     }
 
     match key.code {
-        KeyCode::Char('q') => {
+        KeyCode::Char('d') => {
             state.should_quit = true;
+        }
+        KeyCode::Char('q') => {
+            if !snap.panes.is_empty() {
+                state.display_panes_until = Some(Instant::now() + Duration::from_secs(3));
+            }
         }
         KeyCode::Char('[') => enter_copy_mode(host, snap, state),
         KeyCode::Char('/') => enter_search(host, snap, state, true),
@@ -1405,6 +1418,28 @@ fn cycle_pane(host: &HostConnection, snap: &Snapshot) {
     }
 }
 
+fn pane_index_from_key(key: KeyEvent) -> Option<usize> {
+    if !key.modifiers.is_empty() {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char(d @ '0'..='9') => Some((d as u8 - b'0') as usize),
+        _ => None,
+    }
+}
+
+fn focus_pane_by_index(host: &HostConnection, snap: &Snapshot, idx: usize) {
+    let Some(session) = &snap.session_id else {
+        return;
+    };
+    if let Some(pane) = snap.panes.get(idx) {
+        let _ = host.commands.send(HostCommand::Request {
+            method: "session.focus_block".into(),
+            payload: json!({"session_id": session, "block_id": pane.block_id}),
+        });
+    }
+}
+
 pub(crate) fn handle_mouse(
     host: &HostConnection,
     snap: &Snapshot,
@@ -1551,6 +1586,7 @@ pub(crate) fn handle_mouse(
     }
     if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
         state.sidebar_focused = false;
+        state.display_panes_until = None;
     }
     let Some(session) = &snap.session_id else {
         return;
@@ -2417,5 +2453,25 @@ mod tests {
             &prefix,
             KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE)
         ));
+    }
+
+    #[test]
+    fn pane_index_digit_parses_zero_through_nine() {
+        assert_eq!(
+            pane_index_from_key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE)),
+            Some(0)
+        );
+        assert_eq!(
+            pane_index_from_key(KeyEvent::new(KeyCode::Char('9'), KeyModifiers::NONE)),
+            Some(9)
+        );
+        assert_eq!(
+            pane_index_from_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::CONTROL)),
+            None
+        );
+        assert_eq!(
+            pane_index_from_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+            None
+        );
     }
 }

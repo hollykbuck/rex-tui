@@ -439,6 +439,7 @@ pub(crate) struct TuiState {
     pub(crate) current_host_label: String,
     pub(crate) pending_switch: Option<HostEntry>,
     pub(crate) confirm_close: Option<CloseConfirm>,
+    pub(crate) display_panes_until: Option<Instant>,
     pub(crate) copy_mode: Option<CopyModeState>,
     pub(crate) next_copy_epoch: u64,
     pub(crate) search: Option<SearchState>,
@@ -490,6 +491,7 @@ impl TuiState {
             current_host_label,
             pending_switch: None,
             confirm_close: None,
+            display_panes_until: None,
             copy_mode: None,
             next_copy_epoch: 1,
             search: None,
@@ -513,6 +515,7 @@ impl TuiState {
             || self.tab_menu.is_some()
             || self.help_open
             || self.confirm_close.is_some()
+            || self.display_panes_until.is_some()
     }
 
     pub(crate) fn save_settings(&mut self) {
@@ -552,6 +555,9 @@ impl TuiState {
     pub(crate) fn prune_toasts(&mut self) {
         let now = Instant::now();
         self.toasts.retain(|t| t.expires_at > now);
+        if self.display_panes_until.is_some_and(|until| now >= until) {
+            self.display_panes_until = None;
+        }
     }
 
     pub(crate) fn merged_hosts(&self, shared: &[HostEntry]) -> Vec<HostEntry> {

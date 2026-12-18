@@ -4,7 +4,7 @@ use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, Paragraph},
+    widgets::{Block, Borders, Clear, List, ListItem, Paragraph},
 };
 use rex_rune::{
     connection::{HostCommand, HostConnection},
@@ -22,7 +22,7 @@ use crate::{
     snapshot::{Snapshot, TabIndicator},
     state::{SidebarAction, SidebarRow, TabHit, TuiState},
     theme::rgb_color,
-    ui::format_status_endpoint,
+    ui::{centered_rect, format_status_endpoint},
 };
 
 fn is_shell_program(prog: &str) -> bool {
@@ -154,6 +154,10 @@ pub(crate) fn render(
                 f.render_widget(loading, content);
             }
         }
+    }
+
+    if state.display_panes_until.is_some() {
+        render_display_panes(f, snap, &state.theme);
     }
 
     if let Some(status_rect) = status_area {
@@ -724,6 +728,81 @@ pub(crate) fn activate_sidebar_row(
                 method: "session.focus_window".into(),
                 payload: json!({"session_id": session, "window_id": window}),
             });
+        }
+    }
+}
+
+fn big_digit_lines(digit: usize) -> Option<[&'static str; 5]> {
+    match digit {
+        0 => Some(["███", "█ █", "█ █", "█ █", "███"]),
+        1 => Some([" █ ", "██ ", " █ ", " █ ", "███"]),
+        2 => Some(["███", "  █", "███", "█  ", "███"]),
+        3 => Some(["███", "  █", "███", "  █", "███"]),
+        4 => Some(["█ █", "█ █", "███", "  █", "  █"]),
+        5 => Some(["███", "█  ", "███", "  █", "███"]),
+        6 => Some(["███", "█  ", "███", "█ █", "███"]),
+        7 => Some(["███", "  █", "  █", "  █", "  █"]),
+        8 => Some(["███", "█ █", "███", "█ █", "███"]),
+        9 => Some(["███", "█ █", "███", "  █", "███"]),
+        _ => None,
+    }
+}
+
+fn render_display_panes(
+    f: &mut ratatui::Frame<'_>,
+    snap: &Snapshot,
+    theme: &crate::theme::TuiTheme,
+) {
+    for (idx, pane) in snap.panes.iter().enumerate() {
+        if pane.rect.width < 3 || pane.rect.height < 1 {
+            continue;
+        }
+        let color = if pane.focused {
+            theme.accent
+        } else {
+            theme.warning
+        };
+        let style = Style::default().fg(color).bg(theme.popover);
+        if let Some(rows) = big_digit_lines(idx)
+            && pane.rect.width >= 9
+            && pane.rect.height >= 7
+        {
+            let badge = centered_rect(pane.rect, 7, 7);
+            f.render_widget(Clear, badge);
+            let lines: Vec<Line<'_>> = rows
+                .iter()
+                .map(|r| {
+                    Line::from(Span::styled(
+                        format!(" {r} "),
+                        style.add_modifier(Modifier::BOLD),
+                    ))
+                })
+                .collect();
+            let widget = Paragraph::new(lines).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(color))
+                    .style(Style::default().bg(theme.popover)),
+            );
+            f.render_widget(widget, badge);
+        } else {
+            let text = format!(" {idx} ");
+            let w = (text.len() as u16 + 2).min(pane.rect.width);
+            let h = 3.min(pane.rect.height);
+            let badge = centered_rect(pane.rect, w, h);
+            f.render_widget(Clear, badge);
+            let line = Line::from(Span::styled(text, style.add_modifier(Modifier::BOLD)));
+            let widget = if h >= 3 {
+                Paragraph::new(line).block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(color))
+                        .style(Style::default().bg(theme.popover)),
+                )
+            } else {
+                Paragraph::new(line).style(style.add_modifier(Modifier::BOLD))
+            };
+            f.render_widget(widget, badge);
         }
     }
 }

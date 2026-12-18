@@ -848,7 +848,7 @@ pub(crate) fn render_help_modal(
         Line::from(""),
         Line::from("  % / \"          Split pane horizontally / vertically"),
         Line::from("  h j k l / ←↓↑→ Focus neighbour pane"),
-        Line::from("  o              Cycle panes"),
+        Line::from("  o / q          Cycle panes / display pane numbers (0..9)"),
         Line::from("  z              Toggle pane zoom"),
         Line::from("  x / &          Close pane / tab (with confirmation)"),
         Line::from("  c / t          New tab"),
@@ -862,7 +862,7 @@ pub(crate) fn render_help_modal(
         Line::from("  I              Server info, Tailscale, & Device Pairing"),
         Line::from("  b / e          Toggle sidebar / focus sidebar"),
         Line::from("  ,              Settings (tui.json + workspace.json)"),
-        Line::from("  ? / q          This help / detach & quit"),
+        Line::from("  ? / d          This help / detach & quit"),
     ];
     let width = area.width.min(68).max(36);
     let height = area.height.min((lines.len() as u16 + 2).max(10));
