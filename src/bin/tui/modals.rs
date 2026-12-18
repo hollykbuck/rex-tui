@@ -13,7 +13,7 @@ use rex_rune::{
 use serde_json::json;
 
 use crate::{
-    input::new_tab,
+    input::{new_tab, new_tab_in_session},
     snapshot::Snapshot,
     state::{
         CloseConfirm, HostSwitcherState, ServerPanelState, SettingId, SettingsModalState,
@@ -476,10 +476,10 @@ pub(crate) fn execute_tab_menu_action(
         1 => {
             state.collapsed_sessions.remove(&menu.session);
             let _ = host.commands.send(HostCommand::Select(menu.session.clone()));
-            let _ = host.commands.send(HostCommand::Request {
-                method: "session.new_window".into(),
-                payload: json!({"session_id": menu.session}),
-            });
+            let cwd_from = (snap.session_id.as_deref() == Some(menu.session.as_str()))
+                .then_some(snap.focused_block.as_deref())
+                .flatten();
+            new_tab_in_session(host, &menu.session, cwd_from);
         }
         2 => {
             let label = menu.label.clone();

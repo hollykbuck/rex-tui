@@ -1210,21 +1210,22 @@ pub(crate) fn split_pane(host: &HostConnection, snap: &Snapshot, direction: &str
     });
 }
 
-pub(crate) fn new_tab(host: &HostConnection, snap: &Snapshot) {
-    let Some(session) = &snap.session_id else {
-        return;
-    };
+pub(crate) fn new_tab_in_session(
+    host: &HostConnection,
+    session: &str,
+    cwd_from: Option<&str>,
+) {
     let payload = json!({
         "session_id": session,
         "window_label": rex_rune::connection::DEFAULT_TAB_LABEL,
         "layout": layout::shell_layout(None, None),
         "focus": true,
     });
-    let cmd = match &snap.focused_block {
+    let cmd = match cwd_from {
         Some(block) => HostCommand::NewTerminal {
             method: "session.new_window".into(),
             payload,
-            cwd_from: block.clone(),
+            cwd_from: block.to_owned(),
         },
         None => HostCommand::Request {
             method: "session.new_window".into(),
@@ -1232,6 +1233,13 @@ pub(crate) fn new_tab(host: &HostConnection, snap: &Snapshot) {
         },
     };
     let _ = host.commands.send(cmd);
+}
+
+pub(crate) fn new_tab(host: &HostConnection, snap: &Snapshot) {
+    let Some(session) = &snap.session_id else {
+        return;
+    };
+    new_tab_in_session(host, session, snap.focused_block.as_deref());
 }
 
 fn toggle_zoom(host: &HostConnection, snap: &Snapshot) {
