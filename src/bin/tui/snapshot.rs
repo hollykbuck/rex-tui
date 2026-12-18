@@ -1,0 +1,407 @@
+//! Server model snapshot capture, tab status indicators, and pane layout calculations.
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use rex_rune::{
+    connection::{
+        Command, HostCommand, HostConnection,
+        activity::{ProgramState, TerminalProgress},
+        hosts::SharedHostState,
+        server_info::ServerInfo,
+    },
+    hosts::SharedHost,
+    layout::{self, Side},
+    terminal::Frame,
+};
+use std::{collections::HashMap, sync::Arc};
+
+use crate::{
+    state::{HostEntry, TuiState},
+    ui::qr_half_block_lines,
+};
+
+#[derive(Clone)]
+pub(crate) struct PaneView {
+    pub(crate) block_id: String,
+    pub(crate) rect: Rect,
+    pub(crate) focused: bool,
+    pub(crate) frame: Option<Arc<Frame>>,
+    pub(crate) restore_generation: u64,
+    pub(crate) copy_ended_epoch: u64,
+}
+
+pub(crate) struct SessionSummary {
+    pub(crate) id: String,
+    pub(crate) label: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TabIndicator {
+    None,
+    Done,
+    Working,
+    Error,
+    Blocked,
+    Progress(u8),
+    Indeterminate,
+}
+
+pub(crate) struct TabSummary {
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) active: bool,
+    pub(crate) indicator: TabIndicator,
+}
+
+pub(crate) struct ServerSnapshot {
+    pub(crate) epoch: u64,
+    pub(crate) server_info: ServerInfo,
+    pub(crate) tailscale_in_flight: bool,
+    pub(crate) tailscale_result: Option<String>,
+    pub(crate) pairing_in_flight: bool,
+    pub(crate) pairing_result: Option<String>,
+    pub(crate) pairing_active: bool,
+    pub(crate) pairing_qr_lines: Vec<String>,
+    pub(crate) shared_raw: Vec<SharedHost>,
+}
+
+pub(crate) struct Snapshot {
+    pub(crate) connected: bool,
+    pub(crate) status: String,
+    pub(crate) notice: Option<String>,
+    pub(crate) session_id: Option<String>,
+    pub(crate) session_label: String,
+    pub(crate) sessions: Vec<SessionSummary>,
+    pub(crate) shared_hosts: Vec<HostEntry>,
+    pub(crate) server: ServerSnapshot,
+    pub(crate) active_window_id: Option<String>,
+    pub(crate) tabs: Vec<TabSummary>,
+    pub(crate) panes: Vec<PaneView>,
+    pub(crate) focused_block: Option<String>,
+    pub(crate) zoomed: bool,
+    /// Neighbour block IDs in order: [Left, Down, Up, Right].
+    pub(crate) neighbours: [Option<String>; 4],
+    pub(crate) yanked_texts: Vec<String>,
+}
+
+pub(crate) fn capture_snapshot(host: &HostConnection, body: Rect) -> Snapshot {
+    let model = host.model.lock().expect("host model");
+    let connected = model.connected;
+    let status = model.status.clone();
+    let notice = model.notice.clone();
+    let session_id = model.selected.clone();
+    let session_label = session_id
+        .as_deref()
+        .and_then(|id| model.sessions.iter().find(|s| s.session_id == id))
+        .map(|s| s.label.clone())
+        .filter(|l| !l.is_empty())
+        .or_else(|| session_id.clone())
+        .unwrap_or_else(|| "(no session)".into());
+
+    let sessions = model
+        .sessions
+        .iter()
+        .map(|s| SessionSummary {
+            id: s.session_id.clone(),
+            label: if s.label.is_empty() {
+                s.session_id.clone()
+            } else {
+                s.label.clone()
+            },
+        })
+        .collect();
+
+    let (shared_hosts, shared_raw) = match &model.shared {
+        SharedHostState::Loaded(list) => {
+            let entries = list
+                .hosts
+                .iter()
+                .filter_map(|h| {
+                    h.first_valid_endpoint().map(|endpoint| HostEntry {
+                        label: h.label.clone(),
+                        endpoint,
+                        source: "shared",
+                    })
+                })
+                .collect();
+            (entries, list.hosts.clone())
+        }
+        _ => (Vec::new(), Vec::new()),
+    };
+
+    let pairing_qr_lines = model
+        .pairing_symbol
+        .as_ref()
+        .map(qr_half_block_lines)
+        .unwrap_or_default();
+    let server = ServerSnapshot {
+        epoch: model.connection_epoch,
+        server_info: model.server_info.clone(),
+        tailscale_in_flight: model.tailscale_in_flight,
+        tailscale_result: model.tailscale_result.clone(),
+        pairing_in_flight: model.pairing_in_flight,
+        pairing_result: model.pairing_result.clone(),
+        pairing_active: model.pairing_link.is_some(),
+        pairing_qr_lines,
+        shared_raw,
+    };
+
+    let active_window_id = session_id
+        .as_deref()
+        .and_then(|sid| model.active_window_id(sid))
+        .map(str::to_owned);
+
+    let tabs = session_id
+        .as_deref()
+        .and_then(|sid| model.views.get(sid))
+        .map(|view| {
+            view.windows
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, w)| {
+                    let id = w.window_id.clone()?;
+                    let label = w
+                        .label
+                        .clone()
+                        .unwrap_or_else(|| format!("tab {}", idx + 1));
+                    let active = active_window_id.as_deref() == Some(id.as_str());
+                    let indicator = tab_indicator(w, &model.activity, &model.progress);
+                    Some(TabSummary {
+                        id,
+                        label,
+                        active,
+                        indicator,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut panes = Vec::new();
+    let mut focused_block = None;
+    let mut zoomed = false;
+    let mut neighbours = [None, None, None, None];
+    let mut yanked_texts = Vec::new();
+
+    if let Some(window) = model.window() {
+        focused_block = window.focused_block_id.clone();
+        zoomed = window.zoomed_block_id.is_some();
+        let (placements, _) = layout::placements(window, None);
+        let multi = placements.len() > 1;
+        for placement in placements {
+            let rect = normalized_to_rect(placement.rect, body);
+            let is_focused = focused_block.as_deref() == Some(placement.block.as_str());
+            if focused_block.is_none() && is_focused {
+                focused_block = Some(placement.block.clone());
+            }
+            let (frame, restore_generation, copy_ended_epoch) = model
+                .terminals
+                .get(&placement.block)
+                .map(|conn| {
+                    let mut term = conn.model.lock().expect("terminal model");
+                    if let Some(yank) = term.copy_yank.take() {
+                        yanked_texts.push(yank.text);
+                    }
+                    (
+                        term.frame.clone(),
+                        term.restore_generation,
+                        term.copy_ended_epoch,
+                    )
+                })
+                .unwrap_or((None, 0, 0));
+            let inner = if multi && rect.width >= 3 && rect.height >= 3 {
+                Rect::new(rect.x + 1, rect.y + 1, rect.width - 2, rect.height - 2)
+            } else {
+                rect
+            };
+            panes.push(PaneView {
+                block_id: placement.block,
+                rect: if multi { rect } else { inner },
+                focused: is_focused,
+                frame,
+                restore_generation,
+                copy_ended_epoch,
+            });
+        }
+        if focused_block.is_none() {
+            focused_block = panes.first().map(|p| p.block_id.clone());
+            if let Some(first) = panes.first_mut() {
+                first.focused = true;
+            }
+        }
+        if let Some(block) = &focused_block {
+            neighbours = [
+                layout::neighbour(window, block, Side::Left),
+                layout::neighbour(window, block, Side::Down),
+                layout::neighbour(window, block, Side::Up),
+                layout::neighbour(window, block, Side::Right),
+            ];
+        }
+    }
+
+    Snapshot {
+        connected,
+        status,
+        notice,
+        session_id,
+        session_label,
+        sessions,
+        shared_hosts,
+        server,
+        active_window_id,
+        tabs,
+        panes,
+        focused_block,
+        zoomed,
+        neighbours,
+        yanked_texts,
+    }
+}
+
+pub(crate) fn normalized_to_rect(norm: [f64; 4], area: Rect) -> Rect {
+    let x0 = area.x + (norm[0] * area.width as f64).round() as u16;
+    let y0 = area.y + (norm[1] * area.height as f64).round() as u16;
+    let x1 = area.x + ((norm[0] + norm[2]) * area.width as f64).round() as u16;
+    let y1 = area.y + ((norm[1] + norm[3]) * area.height as f64).round() as u16;
+    let w = x1.saturating_sub(x0).max(1).min(area.width);
+    let h = y1.saturating_sub(y0).max(1).min(area.height);
+    Rect::new(
+        x0.min(area.right().saturating_sub(1)),
+        y0.min(area.bottom().saturating_sub(1)),
+        w,
+        h,
+    )
+}
+
+pub(crate) fn pane_content_rect(pane: &PaneView, multi: bool) -> Rect {
+    if multi && pane.rect.width >= 3 && pane.rect.height >= 3 {
+        Rect::new(
+            pane.rect.x + 1,
+            pane.rect.y + 1,
+            pane.rect.width - 2,
+            pane.rect.height - 2,
+        )
+    } else {
+        pane.rect
+    }
+}
+
+pub(crate) fn sync_pane_sizes(
+    host: &HostConnection,
+    panes: &[PaneView],
+    last_sizes: &mut HashMap<String, (u16, u16)>,
+) {
+    let multi = panes.len() > 1;
+    let session = {
+        let model = host.model.lock().expect("host model");
+        model.selected.clone()
+    };
+    let Some(session) = session else {
+        return;
+    };
+    for pane in panes {
+        let content = pane_content_rect(pane, multi);
+        let size = (content.width.max(1), content.height.max(1));
+        if last_sizes.get(&pane.block_id) != Some(&size) {
+            last_sizes.insert(pane.block_id.clone(), size);
+            let _ = host.commands.send(HostCommand::Terminal {
+                session: session.clone(),
+                block: pane.block_id.clone(),
+                command: Command::Resize(
+                    size.0,
+                    size.1,
+                    size.0.saturating_mul(8),
+                    size.1.saturating_mul(16),
+                ),
+            });
+        }
+    }
+}
+
+pub(crate) fn compute_layout(
+    area: Rect,
+    show_bar: bool,
+    state: &TuiState,
+) -> (Option<Rect>, Rect, Option<Rect>) {
+    let (body_area, status_rect) = if show_bar && area.height > 1 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(1), Constraint::Length(1)])
+            .split(area);
+        (chunks[0], Some(chunks[1]))
+    } else {
+        (area, None)
+    };
+
+    if state.settings.sidebar_open && body_area.width >= 40 {
+        let sb_w = state
+            .tui_config
+            .sidebar_width
+            .clamp(18, 48)
+            .min(body_area.width / 2);
+        let sidebar_rect = Rect::new(body_area.x, body_area.y, sb_w, body_area.height);
+        let pane_area = Rect::new(
+            body_area.x + sb_w,
+            body_area.y,
+            body_area.width - sb_w,
+            body_area.height,
+        );
+        (Some(sidebar_rect), pane_area, status_rect)
+    } else {
+        (None, body_area, status_rect)
+    }
+}
+
+pub(crate) fn tab_indicator(
+    window: &rexrs::api::session::Window,
+    activity: &HashMap<String, std::collections::BTreeMap<String, rex_rune::connection::activity::StatusRecord>>,
+    progress: &HashMap<String, TerminalProgress>,
+) -> TabIndicator {
+    let (placements, _) = layout::placements(window, None);
+    let mut best_prog: Option<ProgramState> = None;
+    let mut best_progress: Option<TerminalProgress> = None;
+
+    for placement in placements {
+        if let Some(records) = activity.get(&placement.block) {
+            for rec in records.values() {
+                let rank = |s: ProgramState| match s {
+                    ProgramState::Idle => 0,
+                    ProgramState::Done => 1,
+                    ProgramState::Working => 2,
+                    ProgramState::Error => 3,
+                    ProgramState::Blocked => 4,
+                };
+                if best_prog.map_or(true, |cur| rank(rec.state) > rank(cur)) {
+                    best_prog = Some(rec.state);
+                }
+            }
+        }
+        if let Some(&prog) = progress.get(&placement.block)
+            && best_progress.map_or(true, |cur| prog.rank() > cur.rank())
+        {
+            best_progress = Some(prog);
+        }
+    }
+
+    match best_prog {
+        Some(ProgramState::Blocked) => return TabIndicator::Blocked,
+        Some(ProgramState::Error) => return TabIndicator::Error,
+        Some(ProgramState::Working) => {
+            if let Some(TerminalProgress::Set(Some(p))) = best_progress {
+                return TabIndicator::Progress(p);
+            }
+            return TabIndicator::Working;
+        }
+        Some(ProgramState::Done) => return TabIndicator::Done,
+        _ => {}
+    }
+
+    match best_progress {
+        Some(TerminalProgress::Error(_)) => TabIndicator::Error,
+        Some(TerminalProgress::Set(Some(p))) | Some(TerminalProgress::Paused(Some(p))) => {
+            TabIndicator::Progress(p)
+        }
+        Some(TerminalProgress::Indeterminate)
+        | Some(TerminalProgress::Set(None))
+        | Some(TerminalProgress::Paused(None)) => TabIndicator::Indeterminate,
+        None => TabIndicator::None,
+    }
+}

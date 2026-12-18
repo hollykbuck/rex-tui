@@ -113,7 +113,7 @@ required-features = ["ui"]
 
 [[bin]]
 name = "rex-tui"
-path = "src/bin/tui.rs"
+path = "src/bin/tui/main.rs"
 required-features = ["tui"]
 
 [[bin]]

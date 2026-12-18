@@ -1,0 +1,617 @@
+//! Frame rendering, VT cell drawing, status bar, and Explorer sidebar.
+use ghostty_vt::style::Underline;
+use ratatui::{
+    layout::Rect,
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, List, ListItem, Paragraph},
+};
+use rex_rune::{
+    connection::{HostCommand, HostConnection},
+    hosts::canonical_endpoint,
+    terminal::{Cell, Frame, copy_mode::CopyUnit},
+};
+use serde_json::json;
+
+use crate::{
+    modals::{
+        render_close_confirm, render_help_modal, render_host_switcher, render_server_panel,
+        render_session_picker, render_settings_modal, render_tab_menu, settings_rows,
+    },
+    snapshot::{Snapshot, TabIndicator},
+    state::{SidebarAction, SidebarRow, TabHit, TuiState},
+    theme::rgb_color,
+    ui::format_status_endpoint,
+};
+
+fn tab_indicator_suffix(indicator: TabIndicator) -> String {
+    match indicator {
+        TabIndicator::None => String::new(),
+        TabIndicator::Done => " ✓".into(),
+        TabIndicator::Working => " *".into(),
+        TabIndicator::Error => " !".into(),
+        TabIndicator::Blocked => " ?".into(),
+        TabIndicator::Progress(p) => format!(" {p}%"),
+        TabIndicator::Indeterminate => " …".into(),
+    }
+}
+
+pub(crate) fn render(
+    f: &mut ratatui::Frame<'_>,
+    snap: &Snapshot,
+    endpoint: &str,
+    state: &mut TuiState,
+    sidebar_rect: Option<Rect>,
+    main_area: Rect,
+    status_area: Option<Rect>,
+) {
+    let full_area = f.area();
+    if let Some(sb_rect) = sidebar_rect {
+        render_sidebar(f, state, sb_rect);
+    }
+
+    if snap.panes.is_empty() {
+        let msg = if snap.connected {
+            "Connected, waiting for session/pane...".to_string()
+        } else {
+            format!("{} ({endpoint})", snap.status)
+        };
+        let empty = Paragraph::new(msg).style(Style::default().fg(state.theme.muted));
+        f.render_widget(empty, main_area);
+    } else {
+        let multi = snap.panes.len() > 1;
+        for pane in &snap.panes {
+            let content = if multi {
+                let border_style = if pane.focused {
+                    Style::default().fg(state.theme.accent)
+                } else {
+                    Style::default().fg(state.theme.border_subtle)
+                };
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(border_style);
+                let inner = block.inner(pane.rect);
+                f.render_widget(block, pane.rect);
+                inner
+            } else {
+                pane.rect
+            };
+
+            if let Some(frame) = &pane.frame {
+                let show_cursor = pane.focused && !state.has_overlay() && !state.sidebar_focused;
+                render_vt_frame(f, frame, content, show_cursor);
+            } else {
+                let loading = Paragraph::new("Attaching terminal stream...")
+                    .style(Style::default().fg(state.theme.muted));
+                f.render_widget(loading, content);
+            }
+        }
+    }
+
+    if let Some(status_rect) = status_area {
+        render_status_bar(f, snap, endpoint, state, status_rect);
+    } else {
+        state.last_tab_hits.clear();
+    }
+
+    if let Some(picker_state) = &mut state.session_picker {
+        render_session_picker(f, snap, picker_state, &state.theme, full_area);
+    }
+
+    if let Some(switcher) = &mut state.host_switcher {
+        render_host_switcher(
+            f,
+            switcher,
+            &state.current_endpoint,
+            &state.theme,
+            full_area,
+        );
+    }
+
+    if let Some(panel) = &mut state.server_panel {
+        render_server_panel(
+            f,
+            snap,
+            panel,
+            &state.current_host_label,
+            &state.theme,
+            full_area,
+        );
+    }
+
+    if state.settings_modal.is_some() {
+        let rows = settings_rows(state);
+        let theme = state.theme;
+        if let Some(modal) = &mut state.settings_modal {
+            render_settings_modal(f, &rows, modal, &theme, full_area);
+        }
+    }
+
+    if let Some(menu) = &mut state.tab_menu {
+        render_tab_menu(f, menu, &state.theme, full_area);
+    }
+
+    if state.help_open {
+        render_help_modal(f, &state.prefix.label, &state.theme, full_area);
+    }
+
+    if let Some(confirm) = &state.confirm_close {
+        render_close_confirm(f, confirm, &state.theme, full_area);
+    }
+}
+
+pub(crate) fn render_vt_frame(
+    f: &mut ratatui::Frame<'_>,
+    frame: &Frame,
+    area: Rect,
+    show_cursor: bool,
+) {
+    let default_fg = rgb_color(frame.fg);
+    let default_bg = rgb_color(frame.bg);
+    let buf = f.buffer_mut();
+
+    let rows = area.height.min(frame.rows);
+    let cols = area.width.min(frame.cols);
+
+    for r in 0..rows {
+        let Some(row_cells) = frame.cells.get(r as usize) else {
+            continue;
+        };
+        let sel_range = frame.selection_rows.get(r as usize).copied().flatten();
+        let search_matches = frame
+            .search
+            .as_ref()
+            .map(|s| s.on_row(r as usize))
+            .unwrap_or(&[]);
+        let y = area.y + r;
+        for c in 0..cols {
+            let Some(cell) = row_cells.get(c as usize) else {
+                continue;
+            };
+            let x = area.x + c;
+            let Some(buf_cell) = buf.cell_mut((x, y)) else {
+                continue;
+            };
+            if cell.spacer_tail {
+                buf_cell.set_symbol("");
+                continue;
+            }
+            let raw_symbol = if cell.text.is_empty() {
+                " "
+            } else {
+                cell.text.as_str()
+            };
+            let has_tail_in_area =
+                c + 1 < cols && row_cells.get(c as usize + 1).is_some_and(|n| n.spacer_tail);
+            let max_width = if has_tail_in_area { 2 } else { 1 };
+            let actual_width = Span::raw(raw_symbol).width();
+            let symbol = if actual_width > max_width {
+                if has_tail_in_area { "  " } else { " " }
+            } else {
+                raw_symbol
+            };
+            buf_cell.set_symbol(symbol);
+
+            let mut style = cell_style(cell, default_fg, default_bg);
+            let col_idx = c as usize;
+            if let Some((start, end)) = sel_range
+                && col_idx >= start
+                && col_idx <= end
+            {
+                style = style.fg(Color::Black).bg(Color::LightBlue);
+            } else if let Some((_, _, selected)) = search_matches
+                .iter()
+                .find(|&&(start, end, _)| col_idx >= start && col_idx <= end)
+            {
+                style = if *selected {
+                    style.fg(Color::Black).bg(Color::Yellow)
+                } else {
+                    style.fg(Color::Black).bg(Color::DarkGray)
+                };
+            }
+            buf_cell.set_style(style);
+        }
+    }
+
+    if show_cursor {
+        let cursor = frame.copy.map(|c| c.cursor).or(frame.cursor);
+        if let Some((cx, cy)) = cursor
+            && cx < area.width
+            && cy < area.height
+        {
+            f.set_cursor_position((area.x + cx, area.y + cy));
+        }
+    }
+}
+
+fn cell_style(cell: &Cell, default_fg: Color, default_bg: Color) -> Style {
+    let mut fg = rgb_color(cell.fg);
+    let mut bg = if cell.explicit_bg {
+        rgb_color(cell.bg)
+    } else {
+        default_bg
+    };
+    if cell.style.inverse {
+        std::mem::swap(&mut fg, &mut bg);
+    }
+    if fg == Color::Reset {
+        fg = default_fg;
+    }
+
+    let mut mods = Modifier::empty();
+    if cell.style.bold {
+        mods |= Modifier::BOLD;
+    }
+    if cell.style.italic {
+        mods |= Modifier::ITALIC;
+    }
+    if cell.style.faint {
+        mods |= Modifier::DIM;
+    }
+    if cell.style.underline != Underline::None {
+        mods |= Modifier::UNDERLINED;
+    }
+    if cell.style.strikethrough {
+        mods |= Modifier::CROSSED_OUT;
+    }
+
+    Style::default().fg(fg).bg(bg).add_modifier(mods)
+}
+
+fn render_status_bar(
+    f: &mut ratatui::Frame<'_>,
+    snap: &Snapshot,
+    endpoint: &str,
+    state: &mut TuiState,
+    area: Rect,
+) {
+    state.last_tab_hits.clear();
+    if let Some(search) = &state.search {
+        let stats = snap
+            .panes
+            .iter()
+            .find(|p| p.block_id == search.block)
+            .and_then(|p| p.frame.as_ref())
+            .and_then(|frame| frame.search.as_ref())
+            .map(|res| {
+                if res.total == 0 {
+                    " [0/0]".to_string()
+                } else if let Some(idx) = res.index {
+                    format!(" [{}/{}]", idx + 1, res.total)
+                } else {
+                    format!(" [{}]", res.total)
+                }
+            })
+            .unwrap_or_default();
+        let hint = if search.editing {
+            "  (Enter: lock  Esc: clear)"
+        } else {
+            "  (n/N: next/prev  /: edit  Esc: clear)"
+        };
+        let line = Line::from(vec![
+            Span::styled(
+                " SEARCH ",
+                Style::default()
+                    .fg(state.theme.on_accent)
+                    .bg(state.theme.warning)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" /{}", search.query),
+                Style::default().fg(state.theme.ink),
+            ),
+            Span::styled(stats, Style::default().fg(state.theme.accent)),
+            Span::styled(hint, Style::default().fg(state.theme.muted)),
+        ]);
+        let bar = Paragraph::new(line).style(Style::default().bg(state.theme.ground));
+        f.render_widget(bar, area);
+        return;
+    }
+
+    let mut spans = Vec::new();
+    if state.prefix_active {
+        spans.push(Span::styled(
+            format!(" {} ", state.prefix.label),
+            Style::default()
+                .fg(state.theme.on_accent)
+                .bg(state.theme.warning)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else if let Some(cm) = &state.copy_mode {
+        let unit_label = snap
+            .panes
+            .iter()
+            .find(|p| p.block_id == cm.block)
+            .and_then(|p| p.frame.as_ref())
+            .and_then(|fr| fr.copy)
+            .and_then(|c| c.unit)
+            .map(|u| match u {
+                CopyUnit::Char => " VISUAL ",
+                CopyUnit::Line => " V-LINE ",
+                CopyUnit::Block => " V-BLOCK ",
+            })
+            .unwrap_or(" COPY ");
+        spans.push(Span::styled(
+            unit_label,
+            Style::default()
+                .fg(state.theme.on_accent)
+                .bg(state.theme.accent2)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else if snap.connected {
+        spans.push(Span::styled(
+            " REX ",
+            Style::default()
+                .fg(state.theme.on_accent)
+                .bg(state.theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        spans.push(Span::styled(
+            " OFFLINE ",
+            Style::default()
+                .fg(state.theme.on_accent)
+                .bg(state.theme.danger)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    if snap.zoomed {
+        spans.push(Span::styled(
+            " ZOOM ",
+            Style::default()
+                .fg(state.theme.on_accent)
+                .bg(state.theme.live)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    spans.push(Span::styled(
+        format!(" [{}] {} ", state.current_host_label, snap.session_label),
+        Style::default().fg(state.theme.ink),
+    ));
+
+    for (i, tab) in snap.tabs.iter().enumerate() {
+        let style = if tab.active {
+            Style::default()
+                .fg(state.theme.on_accent)
+                .bg(state.theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(state.theme.muted)
+                .bg(state.theme.sidebar)
+        };
+        let suffix = tab_indicator_suffix(tab.indicator);
+        let pill = Span::styled(format!(" {}:{}{} ", i + 1, tab.label, suffix), style);
+        let pill_x = area.x + spans.iter().map(|s| s.width()).sum::<usize>() as u16;
+        let pill_w = pill.width() as u16;
+        if let Some(sid) = &snap.session_id
+            && pill_x < area.right()
+        {
+            state.last_tab_hits.push(TabHit {
+                rect: Rect::new(pill_x, area.y, pill_w.min(area.right() - pill_x), 1),
+                session: sid.clone(),
+                window: tab.id.clone(),
+                label: tab.label.clone(),
+            });
+        }
+        spans.push(pill);
+        if !tab.active && tab.indicator != TabIndicator::None {
+            let dot_color = match tab.indicator {
+                TabIndicator::Blocked | TabIndicator::Error => state.theme.danger,
+                TabIndicator::Working | TabIndicator::Indeterminate => state.theme.warning,
+                TabIndicator::Done => state.theme.live,
+                TabIndicator::Progress(_) => state.theme.accent,
+                TabIndicator::None => state.theme.muted,
+            };
+            spans.push(Span::styled("• ", Style::default().fg(dot_color)));
+        } else {
+            spans.push(Span::raw(" "));
+        }
+    }
+
+    let endpoint_short = format_status_endpoint(endpoint);
+    let right_text = if state.prefix_active {
+        "%:split  \":vsplit  [:copy  /:search  H:hosts  ,:settings  ?:help  q:quit"
+    } else if state.copy_mode.is_some() {
+        "hjkl/wb0$:move  v/V/C-v:sel  y:yank  /:search  n/N:match  q/Esc:exit"
+    } else if let Some(notice) = state.copy_notice.as_deref().or(snap.notice.as_deref()) {
+        notice
+    } else {
+        endpoint_short.as_str()
+    };
+
+    let left_len: usize = spans.iter().map(|s| s.width()).sum();
+    let avail = area.width as usize;
+    if avail > left_len + 1 {
+        let pad = avail.saturating_sub(left_len + right_text.len() + 1);
+        spans.push(Span::raw(" ".repeat(pad)));
+        spans.push(Span::styled(
+            right_text,
+            Style::default().fg(state.theme.muted),
+        ));
+    }
+
+    let bar = Paragraph::new(Line::from(spans)).style(Style::default().bg(state.theme.ground));
+    f.render_widget(bar, area);
+}
+
+pub(crate) fn build_sidebar_rows(snap: &Snapshot, state: &TuiState) -> Vec<SidebarRow> {
+    let mut rows = Vec::new();
+    let hosts = state.merged_hosts(&snap.shared_hosts);
+    let active_canon = canonical_endpoint(&state.current_endpoint);
+
+    for host in hosts {
+        let host_canon = canonical_endpoint(&host.endpoint);
+        let is_active_host = host_canon == active_canon;
+        let host_expanded = is_active_host && !state.collapsed_hosts.contains(&host_canon);
+        let host_prefix = if host_expanded { "▾" } else { "▸" };
+        rows.push(SidebarRow {
+            label: format!("{host_prefix} {}", host.label),
+            indicator: TabIndicator::None,
+            active: is_active_host && snap.session_id.is_none(),
+            action: SidebarAction::SwitchHost(host),
+        });
+
+        if host_expanded {
+            for sess in &snap.sessions {
+                let is_active_sess = snap.session_id.as_deref() == Some(sess.id.as_str());
+                let sess_expanded =
+                    is_active_sess && !state.collapsed_sessions.contains(&sess.id);
+                let sess_prefix = if sess_expanded { "▾" } else { "▸" };
+                rows.push(SidebarRow {
+                    label: format!("  {sess_prefix} {}", sess.label),
+                    indicator: TabIndicator::None,
+                    active: is_active_sess && snap.tabs.is_empty(),
+                    action: SidebarAction::SelectSession(sess.id.clone()),
+                });
+
+                if sess_expanded {
+                    for (idx, tab) in snap.tabs.iter().enumerate() {
+                        rows.push(SidebarRow {
+                            label: format!("    {}:{}", idx + 1, tab.label),
+                            indicator: tab.indicator,
+                            active: tab.active,
+                            action: SidebarAction::SelectTab {
+                                session: sess.id.clone(),
+                                window: tab.id.clone(),
+                            },
+                        });
+                    }
+                }
+            }
+        }
+    }
+    rows
+}
+
+fn render_sidebar(f: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect) {
+    let theme = state.theme;
+    let border_style = if state.sidebar_focused {
+        Style::default().fg(theme.accent)
+    } else {
+        Style::default().fg(theme.border_subtle)
+    };
+    let items: Vec<ListItem> = state
+        .last_sidebar_rows
+        .iter()
+        .map(|row| {
+            let suffix = tab_indicator_suffix(row.indicator);
+            let style = if row.active {
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.ink)
+            };
+            ListItem::new(format!("{}{}", row.label, suffix)).style(style)
+        })
+        .collect();
+
+    let title = if state.sidebar_focused {
+        " Explorer (Enter/Esc) "
+    } else {
+        " Explorer "
+    };
+    let highlight = if state.sidebar_focused {
+        Style::default()
+            .fg(theme.on_accent)
+            .bg(theme.accent)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().add_modifier(Modifier::BOLD)
+    };
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .title(title)
+                .borders(Borders::ALL)
+                .border_style(border_style)
+                .style(Style::default().bg(theme.sidebar).fg(theme.ink)),
+        )
+        .highlight_style(highlight);
+    f.render_stateful_widget(list, area, &mut state.sidebar_list);
+}
+
+pub(crate) fn set_sidebar_collapsed(
+    snap: &Snapshot,
+    state: &mut TuiState,
+    idx: usize,
+    collapse: Option<bool>,
+) -> bool {
+    let Some(row) = state.last_sidebar_rows.get(idx).cloned() else {
+        return false;
+    };
+    match row.action {
+        SidebarAction::SwitchHost(entry) => {
+            let canon = canonical_endpoint(&entry.endpoint);
+            if canon != canonical_endpoint(&state.current_endpoint) {
+                return false;
+            }
+            let currently_collapsed = state.collapsed_hosts.contains(&canon);
+            let target = collapse.unwrap_or(!currently_collapsed);
+            if target {
+                state.collapsed_hosts.insert(canon);
+            } else {
+                state.collapsed_hosts.remove(&canon);
+            }
+            true
+        }
+        SidebarAction::SelectSession(session_id) => {
+            if snap.session_id.as_deref() != Some(session_id.as_str()) {
+                return false;
+            }
+            let currently_collapsed = state.collapsed_sessions.contains(&session_id);
+            let target = collapse.unwrap_or(!currently_collapsed);
+            if target {
+                state.collapsed_sessions.insert(session_id);
+            } else {
+                state.collapsed_sessions.remove(&session_id);
+            }
+            true
+        }
+        SidebarAction::SelectTab { .. } => false,
+    }
+}
+
+pub(crate) fn activate_sidebar_row(
+    host: &HostConnection,
+    snap: &Snapshot,
+    state: &mut TuiState,
+    idx: usize,
+) {
+    let Some(row) = state.last_sidebar_rows.get(idx).cloned() else {
+        return;
+    };
+    match row.action {
+        SidebarAction::SwitchHost(entry) => {
+            let canon = canonical_endpoint(&entry.endpoint);
+            if canon != canonical_endpoint(&state.current_endpoint) {
+                state.collapsed_hosts.remove(&canon);
+                state.pending_switch = Some(entry);
+            } else {
+                set_sidebar_collapsed(snap, state, idx, None);
+            }
+        }
+        SidebarAction::SelectSession(session_id) => {
+            if snap.session_id.as_deref() == Some(session_id.as_str()) {
+                set_sidebar_collapsed(snap, state, idx, None);
+            } else {
+                state.collapsed_sessions.remove(&session_id);
+                let _ = host.commands.send(HostCommand::Select(session_id.clone()));
+                state
+                    .settings
+                    .sessions
+                    .insert(canonical_endpoint(&state.current_endpoint), session_id);
+                state.save_settings();
+            }
+        }
+        SidebarAction::SelectTab { session, window } => {
+            let _ = host.commands.send(HostCommand::Request {
+                method: "session.focus_window".into(),
+                payload: json!({"session_id": session, "window_id": window}),
+            });
+        }
+    }
+}

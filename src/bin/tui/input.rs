@@ -1,0 +1,2147 @@
+//! Keyboard/mouse routing, copy mode, search, pane actions, and key encoding.
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
+use crossterm::{
+    cursor::SetCursorStyle,
+    event::{
+        DisableMouseCapture, EnableMouseCapture, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+        MouseButton, MouseEvent, MouseEventKind,
+    },
+    execute,
+    terminal::SetTitle,
+};
+use ratatui::widgets::ListState;
+use rex_rune::{
+    connection::{
+        Command, HostCommand, HostConnection, HumanClose, tailscale::TailscaleAction,
+    },
+    hosts::canonical_endpoint,
+    layout,
+    settings::{Host, terminal::CursorStyle as RexCursorStyle, validate_host},
+    terminal::{
+        CursorShape,
+        copy_mode::{CopyModeInput, CopyModeOp, CopyMotion, CopyUnit},
+    },
+};
+use serde_json::json;
+use std::io::{self, Write};
+
+use crate::{
+    modals::{ServerAction, execute_tab_menu_action, open_tab_menu, server_panel_items},
+    render::{activate_sidebar_row, set_sidebar_collapsed},
+    snapshot::{Snapshot, pane_content_rect},
+    state::{
+        CloseConfirm, CopyModeState, HostEditState, HostEntry, HostSwitcherState, SearchState,
+        ServerPanelState, SettingsModalState, SidebarAction, TuiHostConfig, TuiState,
+        host_label_from_endpoint, parse_prefix_spec,
+    },
+    theme::{
+        ThemePickerKind, apply_theme_picker_entry, filtered_theme_entries, open_theme_picker,
+        revert_theme_picker, step_theme_setting,
+    },
+    ui::move_list_selection,
+};
+
+pub(crate) fn handle_key(
+    host: &HostConnection,
+    snap: &Snapshot,
+    state: &mut TuiState,
+    key: KeyEvent,
+) {
+    if let Some(confirm) = state.confirm_close.take() {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                send_close(host, confirm);
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => {}
+            _ => {
+                state.confirm_close = Some(confirm);
+            }
+        }
+        return;
+    }
+
+    if let Some(menu) = state.tab_menu.take() {
+        handle_tab_menu_key(host, snap, state, menu, key);
+        return;
+    }
+
+    if state.help_open {
+        if matches!(
+            key.code,
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::Enter
+        ) {
+            state.help_open = false;
+        }
+        return;
+    }
+
+    if state.settings_modal.is_some() {
+        handle_settings_key(host, state, key);
+        return;
+    }
+
+    if let Some(panel) = state.server_panel.take() {
+        handle_server_panel_key(host, snap, state, panel, key);
+        return;
+    }
+
+    if let Some(switcher) = state.host_switcher.take() {
+        handle_host_switcher_key(host, snap, state, switcher, key);
+        return;
+    }
+
+    if state.session_picker.is_some() {
+        handle_session_picker_key(host, snap, state, key);
+        return;
+    }
+
+    if state.search.as_ref().is_some_and(|s| s.editing) {
+        handle_search_edit_key(host, state, key);
+        return;
+    }
+
+    if state.copy_mode.is_some() {
+        handle_copy_mode_key(host, snap, state, key);
+        return;
+    }
+
+    if let Some(search) = &state.search {
+        match key.code {
+            KeyCode::Esc => {
+                let _ = host.commands.send(HostCommand::Terminal {
+                    session: search.session.clone(),
+                    block: search.block.clone(),
+                    command: Command::Search(String::new()),
+                });
+                state.search = None;
+                return;
+            }
+            KeyCode::Char('n') => {
+                let _ = host.commands.send(HostCommand::Terminal {
+                    session: search.session.clone(),
+                    block: search.block.clone(),
+                    command: Command::SearchStep(true),
+                });
+                return;
+            }
+            KeyCode::Char('N') => {
+                let _ = host.commands.send(HostCommand::Terminal {
+                    session: search.session.clone(),
+                    block: search.block.clone(),
+                    command: Command::SearchStep(false),
+                });
+                return;
+            }
+            KeyCode::Char('/') => {
+                if let Some(s) = &mut state.search {
+                    s.editing = true;
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    if state.sidebar_focused && !state.prefix_active {
+        handle_sidebar_key(host, snap, state, key);
+        return;
+    }
+
+    state.copy_notice = None;
+
+    if state.prefix_active {
+        state.prefix_active = false;
+        handle_prefix_key(host, snap, state, key);
+        return;
+    }
+
+    if key.code == state.prefix.code && key.modifiers == state.prefix.modifiers {
+        state.prefix_active = true;
+        return;
+    }
+
+    send_key_to_focused(host, snap, key);
+}
+
+fn handle_tab_menu_key(
+    host: &HostConnection,
+    snap: &Snapshot,
+    state: &mut TuiState,
+    mut menu: crate::state::TabMenuState,
+    key: KeyEvent,
+) {
+    if let Some(buf) = &mut menu.renaming {
+        match key.code {
+            KeyCode::Esc => {}
+            KeyCode::Enter => {
+                let trimmed = buf.trim().to_string();
+                if !trimmed.is_empty() {
+                    let _ = host.commands.send(HostCommand::Request {
+                        method: "session.set_window_label".into(),
+                        payload: json!({
+                            "session_id": menu.session,
+                            "window_id": menu.window,
+                            "label": trimmed,
+                        }),
+                    });
+                }
+            }
+            KeyCode::Backspace => {
+                buf.pop();
+                state.tab_menu = Some(menu);
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                buf.push(c);
+                state.tab_menu = Some(menu);
+            }
+            _ => {
+                state.tab_menu = Some(menu);
+            }
+        }
+        return;
+    }
+
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => {}
+        KeyCode::Up | KeyCode::Char('k') => {
+            move_list_selection(&mut menu.list, 4, -1);
+            state.tab_menu = Some(menu);
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            move_list_selection(&mut menu.list, 4, 1);
+            state.tab_menu = Some(menu);
+        }
+        KeyCode::Enter => {
+            let idx = menu.list.selected().unwrap_or(0);
+            execute_tab_menu_action(host, snap, state, menu, idx);
+        }
+        _ => {
+            state.tab_menu = Some(menu);
+        }
+    }
+}
+
+fn handle_settings_key(host: &HostConnection, state: &mut TuiState, key: KeyEvent) {
+    let Some(modal) = &mut state.settings_modal else {
+        return;
+    };
+
+    if let Some(picker) = &mut modal.theme_picker {
+        let filtered_len = filtered_theme_entries(picker).len();
+        let preview_at = |picker: &mut crate::theme::ThemePickerState,
+                          state: &mut TuiState,
+                          idx: usize| {
+            picker.list.select(Some(idx));
+            let entry = filtered_theme_entries(picker).get(idx).cloned().cloned();
+            let kind = picker.kind;
+            if let Some(entry) = entry {
+                apply_theme_picker_entry(state, host, kind, &entry);
+            }
+        };
+        let _ = preview_at;
+
+        match key.code {
+            KeyCode::Esc => {
+                if let Some(taken) = modal.theme_picker.take() {
+                    revert_theme_picker(state, host, taken);
+                }
+            }
+            KeyCode::Enter => {
+                modal.theme_picker = None;
+                state.save_settings();
+            }
+            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End => {
+                if filtered_len > 0 {
+                    let next = match key.code {
+                        KeyCode::Up => picker.list.selected().map_or(0, |i| i.saturating_sub(1)),
+                        KeyCode::Down => picker
+                            .list
+                            .selected()
+                            .map_or(0, |i| (i + 1).min(filtered_len - 1)),
+                        KeyCode::PageUp => picker.list.selected().map_or(0, |i| i.saturating_sub(8)),
+                        KeyCode::PageDown => picker
+                            .list
+                            .selected()
+                            .map_or(0, |i| (i + 8).min(filtered_len - 1)),
+                        KeyCode::Home => 0,
+                        KeyCode::End => filtered_len - 1,
+                        _ => 0,
+                    };
+                    picker.list.select(Some(next));
+                    let entry = filtered_theme_entries(picker).get(next).cloned().cloned();
+                    let kind = picker.kind;
+                    if let Some(entry) = entry {
+                        apply_theme_picker_entry(state, host, kind, &entry);
+                    }
+                }
+            }
+            KeyCode::Backspace => {
+                picker.filter.pop();
+                let first = filtered_theme_entries(picker).first().cloned().cloned();
+                if let Some(entry) = first {
+                    picker.list.select(Some(0));
+                    let kind = picker.kind;
+                    apply_theme_picker_entry(state, host, kind, &entry);
+                } else {
+                    picker.list.select(None);
+                }
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                picker.filter.push(c);
+                let first = filtered_theme_entries(picker).first().cloned().cloned();
+                if let Some(entry) = first {
+                    picker.list.select(Some(0));
+                    let kind = picker.kind;
+                    apply_theme_picker_entry(state, host, kind, &entry);
+                } else {
+                    picker.list.select(None);
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    if let Some(buf) = &mut modal.editing_prefix {
+        match key.code {
+            KeyCode::Esc => {
+                modal.editing_prefix = None;
+            }
+            KeyCode::Enter => {
+                let spec = buf.trim().to_string();
+                match parse_prefix_spec(&spec) {
+                    Ok(parsed) => {
+                        state.prefix = parsed;
+                        state.tui_config.prefix = Some(spec);
+                        let _ = state.tui_config.save();
+                        state.copy_notice = Some(format!("Prefix set to {}", state.prefix.label));
+                        modal.editing_prefix = None;
+                    }
+                    Err(err) => {
+                        state.copy_notice = Some(format!("Invalid prefix: {err}"));
+                    }
+                }
+            }
+            KeyCode::Backspace => {
+                buf.pop();
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                buf.push(c);
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    let row_count = 13usize;
+    let selected = modal.list.selected().unwrap_or(0);
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => {
+            state.settings_modal = None;
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            move_list_selection(&mut modal.list, row_count, -1);
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            move_list_selection(&mut modal.list, row_count, 1);
+        }
+        KeyCode::Left | KeyCode::Char('h') => {
+            step_theme_setting(state, host, selected, -1);
+        }
+        KeyCode::Right | KeyCode::Char('l') => {
+            step_theme_setting(state, host, selected, 1);
+        }
+        KeyCode::Enter | KeyCode::Char(' ') => match selected {
+            0 => {
+                let cur = state
+                    .tui_config
+                    .prefix
+                    .clone()
+                    .unwrap_or_else(|| "ctrl+b".into());
+                modal.editing_prefix = Some(cur);
+            }
+            1 => {
+                state.tui_config.mouse_capture = !state.tui_config.mouse_capture;
+                let mut stdout = io::stdout();
+                if state.tui_config.mouse_capture {
+                    let _ = execute!(stdout, EnableMouseCapture);
+                } else {
+                    let _ = execute!(stdout, DisableMouseCapture);
+                }
+                state.save_tui_config();
+            }
+            2 => {
+                state.tui_config.scroll_step = match state.tui_config.scroll_step {
+                    6 => 12,
+                    12 => 24,
+                    24 => 48,
+                    _ => 6,
+                };
+                state.save_tui_config();
+            }
+            3 => {
+                state.tui_config.show_status_bar = !state.tui_config.show_status_bar;
+                state.save_tui_config();
+            }
+            4 => {
+                state.settings.sidebar_open = !state.settings.sidebar_open;
+                if !state.settings.sidebar_open {
+                    state.sidebar_focused = false;
+                }
+                state.save_settings();
+            }
+            5 => {
+                state.settings.sync_shared_hosts = !state.settings.sync_shared_hosts;
+                if state.settings.sync_shared_hosts {
+                    let _ = host.commands.send(HostCommand::WatchSharedHosts);
+                }
+                state.save_settings();
+            }
+            6 => {
+                state.settings.local_rex_config = !state.settings.local_rex_config;
+                state.save_settings();
+            }
+            7 => {
+                state.settings.generated_titles = !state.settings.generated_titles;
+                state.save_settings();
+            }
+            8 => {
+                state.settings.agent_session_naming = !state.settings.agent_session_naming;
+                state.save_settings();
+            }
+            9 => {
+                state.settings.terminal.cursor_force = !state.settings.terminal.cursor_force;
+                state.last_cursor_style = None;
+                state.save_settings();
+            }
+            10 => {
+                state.settings.terminal.cursor_style = match state.settings.terminal.cursor_style {
+                    RexCursorStyle::Block => RexCursorStyle::Bar,
+                    RexCursorStyle::Bar => RexCursorStyle::Underline,
+                    RexCursorStyle::Underline => RexCursorStyle::Block,
+                };
+                state.last_cursor_style = None;
+                state.save_settings();
+            }
+            11 => {
+                let picker = open_theme_picker(state, ThemePickerKind::Chrome);
+                if let Some(modal) = &mut state.settings_modal {
+                    modal.theme_picker = Some(picker);
+                }
+            }
+            12 => {
+                let picker = open_theme_picker(state, ThemePickerKind::Terminal);
+                if let Some(modal) = &mut state.settings_modal {
+                    modal.theme_picker = Some(picker);
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+fn handle_server_panel_key(
+    host: &HostConnection,
+    snap: &Snapshot,
+    state: &mut TuiState,
+    mut panel: ServerPanelState,
+    key: KeyEvent,
+) {
+    if panel.show_qr {
+        if matches!(key.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter) {
+            panel.show_qr = false;
+        }
+        state.server_panel = Some(panel);
+        return;
+    }
+    if panel.confirm_stop {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                let _ = host.commands.send(HostCommand::StopServer {
+                    epoch: snap.server.epoch,
+                });
+                state.copy_notice = Some("Sent StopServer".into());
+                return;
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => {
+                panel.confirm_stop = false;
+                state.server_panel = Some(panel);
+            }
+            _ => {
+                state.server_panel = Some(panel);
+            }
+        }
+        return;
+    }
+
+    let rows = server_panel_items(snap);
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => return,
+        KeyCode::Up | KeyCode::Char('k') => {
+            move_list_selection(&mut panel.list, rows.len(), -1);
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            move_list_selection(&mut panel.list, rows.len(), 1);
+        }
+        KeyCode::Enter | KeyCode::Char(' ') => {
+            if let Some(idx) = panel.list.selected()
+                && let Some(action) = rows.get(idx).map(|(_, a)| *a)
+            {
+                let epoch = snap.server.epoch;
+                let ts = snap
+                    .server
+                    .server_info
+                    .process
+                    .reported()
+                    .and_then(|p| p.tailscale.as_ref());
+                match action {
+                    ServerAction::InfoOnly => {}
+                    ServerAction::ReloadConfig => {
+                        let _ = host.commands.send(HostCommand::ReloadConfig { epoch });
+                        state.copy_notice = Some("Reloading server config...".into());
+                    }
+                    ServerAction::ToggleTailscale => {
+                        if let Some(ts) = ts {
+                            let act = if ts.state == "disabled" || ts.state == "off" {
+                                TailscaleAction::Enable {
+                                    allow_tailnet_members: ts.allow_tailnet_members,
+                                }
+                            } else {
+                                TailscaleAction::Disable
+                            };
+                            let _ = host
+                                .commands
+                                .send(HostCommand::Tailscale { epoch, action: act });
+                        }
+                    }
+                    ServerAction::ToggleTailnetMembers => {
+                        if let Some(ts) = ts {
+                            let _ = host.commands.send(HostCommand::Tailscale {
+                                epoch,
+                                action: TailscaleAction::SetMemberAccess {
+                                    allow_tailnet_members: !ts.allow_tailnet_members,
+                                },
+                            });
+                        }
+                    }
+                    ServerAction::ToggleOutbound => {
+                        if let Some(ts) = ts
+                            && let Some(outbound) = ts.outbound
+                        {
+                            let _ = host.commands.send(HostCommand::Tailscale {
+                                epoch,
+                                action: TailscaleAction::SetOutbound {
+                                    outbound: !outbound,
+                                },
+                            });
+                        }
+                    }
+                    ServerAction::TailscaleLogin => {
+                        let _ = host.commands.send(HostCommand::Tailscale {
+                            epoch,
+                            action: TailscaleAction::Login,
+                        });
+                    }
+                    ServerAction::OpenPairing => {
+                        if snap.server.pairing_active && !snap.server.pairing_qr_lines.is_empty() {
+                            panel.show_qr = true;
+                        } else {
+                            let _ = host.commands.send(HostCommand::OpenPairing { epoch });
+                            panel.show_qr = true;
+                        }
+                    }
+                    ServerAction::ClosePairing => {
+                        let _ = host.commands.send(HostCommand::ClosePairing { epoch });
+                    }
+                    ServerAction::StopServer => {
+                        panel.confirm_stop = true;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    state.server_panel = Some(panel);
+}
+
+fn handle_host_switcher_key(
+    host: &HostConnection,
+    snap: &Snapshot,
+    state: &mut TuiState,
+    mut switcher: HostSwitcherState,
+    key: KeyEvent,
+) {
+    if let Some(edit) = &mut switcher.edit {
+        if edit.editing_text {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => {
+                    edit.editing_text = false;
+                }
+                KeyCode::Backspace => match edit.field {
+                    0 => {
+                        edit.label.pop();
+                    }
+                    1 => {
+                        edit.endpoint.pop();
+                    }
+                    2 => {
+                        edit.shell.pop();
+                    }
+                    _ => {}
+                },
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    match edit.field {
+                        0 => edit.label.push(c),
+                        1 => edit.endpoint.push(c),
+                        2 => edit.shell.push(c),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            state.host_switcher = Some(switcher);
+            return;
+        }
+
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                switcher.edit = None;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                edit.field = edit.field.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                edit.field = (edit.field + 1).min(4);
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => match edit.field {
+                0..=2 => edit.editing_text = true,
+                3 => edit.remote_control = !edit.remote_control,
+                4 => edit.prompts = !edit.prompts,
+                _ => {}
+            },
+            KeyCode::Char('s') => {
+                let new_label = edit.label.trim().to_string();
+                let new_ep = edit.endpoint.trim().to_string();
+                let new_shell =
+                    (!edit.shell.trim().is_empty()).then(|| edit.shell.trim().to_string());
+                if !new_label.is_empty() && !new_ep.is_empty() {
+                    let orig_canon = canonical_endpoint(&edit.original_endpoint);
+                    if let Some(saved) = state
+                        .settings
+                        .hosts
+                        .iter_mut()
+                        .find(|h| canonical_endpoint(&h.endpoint) == orig_canon)
+                    {
+                        saved.label = new_label.clone();
+                        saved.endpoint = new_ep.clone();
+                        saved.shell = new_shell;
+                        saved.remote_control = edit.remote_control;
+                        saved.prompts = edit.prompts;
+                        state.save_settings();
+                    } else if validate_host(&new_label, &new_ep).is_ok() {
+                        state.settings.hosts.push(Host {
+                            label: new_label.clone(),
+                            endpoint: new_ep.clone(),
+                            remote_control: edit.remote_control,
+                            prompts: edit.prompts,
+                            collapsed: false,
+                            shell: new_shell,
+                            shared: None,
+                        });
+                        state.save_settings();
+                    }
+                    if let Some(base) = state
+                        .base_hosts
+                        .iter_mut()
+                        .find(|h| canonical_endpoint(&h.endpoint) == orig_canon)
+                    {
+                        base.label = new_label.clone();
+                        base.endpoint = new_ep.clone();
+                    }
+                    if canonical_endpoint(&state.current_endpoint) == orig_canon {
+                        state.current_host_label = new_label;
+                    }
+                    switcher.hosts = state.merged_hosts(&snap.shared_hosts);
+                    switcher.edit = None;
+                    state.copy_notice = Some("Saved host changes".into());
+                }
+            }
+            _ => {}
+        }
+        state.host_switcher = Some(switcher);
+        return;
+    }
+
+    if let Some(input) = &mut switcher.custom_input {
+        match key.code {
+            KeyCode::Esc => {
+                switcher.custom_input = None;
+            }
+            KeyCode::Enter => {
+                let ep = input.trim().to_string();
+                if !ep.is_empty() {
+                    let label = host_label_from_endpoint(&ep);
+                    let mut saved_to_workspace = false;
+                    if validate_host(&label, &ep).is_ok()
+                        && !state
+                            .settings
+                            .hosts
+                            .iter()
+                            .any(|h| canonical_endpoint(&h.endpoint) == canonical_endpoint(&ep))
+                    {
+                        state.settings.hosts.push(Host {
+                            label: label.clone(),
+                            endpoint: ep.clone(),
+                            remote_control: false,
+                            prompts: true,
+                            collapsed: false,
+                            shell: None,
+                            shared: None,
+                        });
+                        state.save_settings();
+                        saved_to_workspace = true;
+                    } else if !state
+                        .tui_config
+                        .hosts
+                        .iter()
+                        .any(|h| canonical_endpoint(&h.endpoint) == canonical_endpoint(&ep))
+                    {
+                        state.tui_config.hosts.push(TuiHostConfig {
+                            label: label.clone(),
+                            endpoint: ep.clone(),
+                        });
+                        state.save_tui_config();
+                    }
+                    let entry = HostEntry {
+                        label,
+                        endpoint: ep,
+                        source: if saved_to_workspace { "saved" } else { "tui" },
+                    };
+                    if !state.base_hosts.iter().any(|h| {
+                        canonical_endpoint(&h.endpoint) == canonical_endpoint(&entry.endpoint)
+                    }) {
+                        state.base_hosts.push(entry.clone());
+                    }
+                    state.pending_switch = Some(entry);
+                }
+                return;
+            }
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                input.push(c);
+            }
+            _ => {}
+        }
+        state.host_switcher = Some(switcher);
+        return;
+    }
+
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => return,
+        KeyCode::Up | KeyCode::Char('k') => {
+            move_list_selection(&mut switcher.list, switcher.hosts.len(), -1);
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            move_list_selection(&mut switcher.list, switcher.hosts.len(), 1);
+        }
+        KeyCode::Enter => {
+            if let Some(idx) = switcher.list.selected()
+                && let Some(entry) = switcher.hosts.get(idx).cloned()
+                && canonical_endpoint(&entry.endpoint) != canonical_endpoint(&state.current_endpoint)
+            {
+                state.pending_switch = Some(entry);
+            }
+            return;
+        }
+        KeyCode::Char('a') | KeyCode::Char('c') => {
+            switcher.custom_input = Some(String::new());
+        }
+        KeyCode::Char('e') => {
+            if let Some(idx) = switcher.list.selected()
+                && let Some(entry) = switcher.hosts.get(idx).cloned()
+            {
+                let canon = canonical_endpoint(&entry.endpoint);
+                let saved = state
+                    .settings
+                    .hosts
+                    .iter()
+                    .find(|h| canonical_endpoint(&h.endpoint) == canon);
+                switcher.edit = Some(HostEditState {
+                    original_endpoint: entry.endpoint.clone(),
+                    field: 0,
+                    label: saved.map_or(entry.label, |h| h.label.clone()),
+                    endpoint: saved.map_or(entry.endpoint, |h| h.endpoint.clone()),
+                    shell: saved.and_then(|h| h.shell.clone()).unwrap_or_default(),
+                    remote_control: saved.is_some_and(|h| h.remote_control),
+                    prompts: saved.is_none_or(|h| h.prompts),
+                    editing_text: false,
+                });
+            }
+        }
+        KeyCode::Char('p') => {
+            if let Some(idx) = switcher.list.selected()
+                && let Some(entry) = switcher.hosts.get(idx).cloned()
+            {
+                let id = state.next_write_id;
+                state.next_write_id += 1;
+                let _ = host.commands.send(HostCommand::PutSharedHost {
+                    id,
+                    epoch: snap.server.epoch,
+                    host: json!({
+                        "label": entry.label,
+                        "endpoints": [entry.endpoint],
+                    }),
+                });
+                state.copy_notice = Some(format!("Synced {} to server hosts", entry.label));
+            }
+        }
+        KeyCode::Char('d') => {
+            if let Some(idx) = switcher.list.selected()
+                && let Some(entry) = switcher.hosts.get(idx).cloned()
+            {
+                let target_canon = canonical_endpoint(&entry.endpoint);
+                if entry.source == "shared" {
+                    if let Some(shared) = snap.server.shared_raw.iter().find(|sh| {
+                        sh.first_valid_endpoint()
+                            .is_some_and(|ep| canonical_endpoint(&ep) == target_canon)
+                    }) {
+                        let id = state.next_write_id;
+                        state.next_write_id += 1;
+                        let _ = host.commands.send(HostCommand::RemoveSharedHost {
+                            id,
+                            epoch: snap.server.epoch,
+                            host_id: shared.id.clone(),
+                        });
+                        state.copy_notice = Some(format!("Removing shared host {}", entry.label));
+                    }
+                } else if entry.source == "saved" || entry.source == "tui" {
+                    state
+                        .settings
+                        .hosts
+                        .retain(|h| canonical_endpoint(&h.endpoint) != target_canon);
+                    let _ = state.settings.save_merged(&state.settings_path);
+                    state
+                        .tui_config
+                        .hosts
+                        .retain(|h| canonical_endpoint(&h.endpoint) != target_canon);
+                    let _ = state.tui_config.save();
+                    state
+                        .base_hosts
+                        .retain(|h| canonical_endpoint(&h.endpoint) != target_canon);
+                    switcher.hosts.remove(idx);
+                    if switcher.hosts.is_empty() {
+                        switcher.list.select(None);
+                    } else {
+                        switcher.list.select(Some(idx.min(switcher.hosts.len() - 1)));
+                    }
+                    state.copy_notice = Some(format!("Removed host {}", entry.label));
+                }
+            }
+        }
+        _ => {}
+    }
+    state.host_switcher = Some(switcher);
+}
+
+fn handle_session_picker_key(
+    host: &HostConnection,
+    snap: &Snapshot,
+    state: &mut TuiState,
+    key: KeyEvent,
+) {
+    let Some(picker) = &mut state.session_picker else {
+        return;
+    };
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => {
+            state.session_picker = None;
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            move_list_selection(picker, snap.sessions.len(), -1);
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            move_list_selection(picker, snap.sessions.len(), 1);
+        }
+        KeyCode::Enter => {
+            if let Some(idx) = picker.selected()
+                && let Some(session) = snap.sessions.get(idx)
+            {
+                let _ = host.commands.send(HostCommand::Select(session.id.clone()));
+                state
+                    .settings
+                    .sessions
+                    .insert(canonical_endpoint(&state.current_endpoint), session.id.clone());
+                state.save_settings();
+            }
+            state.session_picker = None;
+        }
+        KeyCode::Char('c') => {
+            let _ = host.commands.send(HostCommand::CreateSession {
+                label: None,
+                shell: None,
+            });
+            state.session_picker = None;
+        }
+        _ => {}
+    }
+}
+
+fn handle_sidebar_key(
+    host: &HostConnection,
+    snap: &Snapshot,
+    state: &mut TuiState,
+    key: KeyEvent,
+) {
+    if key.code == state.prefix.code && key.modifiers == state.prefix.modifiers {
+        state.prefix_active = true;
+        return;
+    }
+    match key.code {
+        KeyCode::Esc | KeyCode::Tab | KeyCode::Char('q') => {
+            state.sidebar_focused = false;
+        }
+        KeyCode::Left | KeyCode::Char('h') => {
+            if let Some(idx) = state.sidebar_list.selected() {
+                set_sidebar_collapsed(snap, state, idx, Some(true));
+            }
+        }
+        KeyCode::Right | KeyCode::Char('l') => {
+            let expanded = state
+                .sidebar_list
+                .selected()
+                .is_some_and(|idx| set_sidebar_collapsed(snap, state, idx, Some(false)));
+            if !expanded {
+                state.sidebar_focused = false;
+            }
+        }
+        KeyCode::Char(' ') => {
+            if let Some(idx) = state.sidebar_list.selected() {
+                set_sidebar_collapsed(snap, state, idx, None);
+            }
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            let len = state.last_sidebar_rows.len();
+            move_list_selection(&mut state.sidebar_list, len, -1);
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            let len = state.last_sidebar_rows.len();
+            move_list_selection(&mut state.sidebar_list, len, 1);
+        }
+        KeyCode::Enter => {
+            if let Some(idx) = state.sidebar_list.selected() {
+                activate_sidebar_row(host, snap, state, idx);
+            }
+        }
+        KeyCode::Char('b') => {
+            state.settings.sidebar_open = false;
+            state.sidebar_focused = false;
+            state.save_settings();
+        }
+        KeyCode::Char('n') => new_tab(host, snap),
+        KeyCode::Char('c') => {
+            let _ = host.commands.send(HostCommand::CreateSession {
+                label: None,
+                shell: None,
+            });
+        }
+        _ => {}
+    }
+}
+
+fn handle_prefix_key(
+    host: &HostConnection,
+    snap: &Snapshot,
+    state: &mut TuiState,
+    key: KeyEvent,
+) {
+    match key.code {
+        KeyCode::Char('q') => {
+            state.should_quit = true;
+        }
+        KeyCode::Char('[') => enter_copy_mode(host, snap, state),
+        KeyCode::Char('/') => enter_search(host, snap, state, true),
+        KeyCode::PageUp => scroll_focused(host, snap, -(state.tui_config.scroll_step as isize)),
+        KeyCode::PageDown => scroll_focused(host, snap, state.tui_config.scroll_step as isize),
+        KeyCode::Char(',') => {
+            let mut list = ListState::default();
+            list.select(Some(0));
+            state.settings_modal = Some(SettingsModalState {
+                list,
+                editing_prefix: None,
+                theme_picker: None,
+            });
+        }
+        KeyCode::Char('b') => {
+            state.settings.sidebar_open = !state.settings.sidebar_open;
+            if !state.settings.sidebar_open {
+                state.sidebar_focused = false;
+            }
+            state.save_settings();
+        }
+        KeyCode::Char('e') => {
+            if !state.settings.sidebar_open {
+                state.settings.sidebar_open = true;
+                state.save_settings();
+            }
+            state.sidebar_focused = !state.sidebar_focused;
+        }
+        KeyCode::Char('?') => {
+            state.help_open = true;
+        }
+        KeyCode::Char('H') => {
+            let hosts = state.merged_hosts(&snap.shared_hosts);
+            let active_canon = canonical_endpoint(&state.current_endpoint);
+            let selected = hosts
+                .iter()
+                .position(|h| canonical_endpoint(&h.endpoint) == active_canon)
+                .or_else(|| (!hosts.is_empty()).then_some(0));
+            let mut list = ListState::default();
+            list.select(selected);
+            state.host_switcher = Some(HostSwitcherState {
+                list,
+                hosts,
+                custom_input: None,
+                edit: None,
+            });
+        }
+        KeyCode::Char('I') => {
+            let mut list = ListState::default();
+            list.select(Some(0));
+            state.server_panel = Some(ServerPanelState {
+                list,
+                confirm_stop: false,
+                show_qr: false,
+            });
+        }
+        KeyCode::Char('s') => {
+            let mut list = ListState::default();
+            let current_idx = snap
+                .session_id
+                .as_deref()
+                .and_then(|id| snap.sessions.iter().position(|s| s.id == id))
+                .or_else(|| (!snap.sessions.is_empty()).then_some(0));
+            list.select(current_idx);
+            state.session_picker = Some(list);
+        }
+        KeyCode::Char('c') => {
+            let _ = host.commands.send(HostCommand::CreateSession {
+                label: None,
+                shell: None,
+            });
+        }
+        KeyCode::Char('%') => split_pane(host, snap, "horizontal"),
+        KeyCode::Char('"') => split_pane(host, snap, "vertical"),
+        KeyCode::Char('t') => new_tab(host, snap),
+        KeyCode::Char('z') => toggle_zoom(host, snap),
+        KeyCode::Char('x') => {
+            if let (Some(session), Some(block)) = (&snap.session_id, &snap.focused_block) {
+                state.confirm_close = Some(CloseConfirm::Pane {
+                    session: session.clone(),
+                    block: block.clone(),
+                });
+            }
+        }
+        KeyCode::Char('&') => {
+            if let (Some(session), Some(window)) = (&snap.session_id, &snap.active_window_id) {
+                let label = snap
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == *window)
+                    .map_or_else(|| "tab".into(), |t| t.label.clone());
+                state.confirm_close = Some(CloseConfirm::Tab {
+                    session: session.clone(),
+                    window: window.clone(),
+                    label,
+                });
+            }
+        }
+        KeyCode::Char('n') => cycle_tab(host, snap, 1),
+        KeyCode::Char('p') => cycle_tab(host, snap, -1),
+        KeyCode::Char(d @ '1'..='9') => {
+            select_tab(host, snap, (d as u8 - b'1') as usize);
+        }
+        KeyCode::Char('o') => cycle_pane(host, snap),
+        KeyCode::Left | KeyCode::Char('h') => focus_neighbour(host, snap, 0),
+        KeyCode::Down | KeyCode::Char('j') => focus_neighbour(host, snap, 1),
+        KeyCode::Up | KeyCode::Char('k') => focus_neighbour(host, snap, 2),
+        KeyCode::Right | KeyCode::Char('l') => focus_neighbour(host, snap, 3),
+        _ if key.code == state.prefix.code && key.modifiers == state.prefix.modifiers => {
+            send_key_to_focused(host, snap, key);
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn split_pane(host: &HostConnection, snap: &Snapshot, direction: &str) {
+    let Some(session) = &snap.session_id else {
+        return;
+    };
+    let Some(block) = &snap.focused_block else {
+        return;
+    };
+    let payload = json!({
+        "session_id": session,
+        "anchor_id": block,
+        "direction": direction,
+        "side": "after",
+        "layout": layout::shell_layout(None, None),
+        "focus": true,
+    });
+    let _ = host.commands.send(HostCommand::NewTerminal {
+        method: "session.new_split".into(),
+        payload,
+        cwd_from: block.clone(),
+    });
+}
+
+pub(crate) fn new_tab(host: &HostConnection, snap: &Snapshot) {
+    let Some(session) = &snap.session_id else {
+        return;
+    };
+    let payload = json!({
+        "session_id": session,
+        "window_label": rex_rune::connection::DEFAULT_TAB_LABEL,
+        "layout": layout::shell_layout(None, None),
+        "focus": true,
+    });
+    let cmd = match &snap.focused_block {
+        Some(block) => HostCommand::NewTerminal {
+            method: "session.new_window".into(),
+            payload,
+            cwd_from: block.clone(),
+        },
+        None => HostCommand::Request {
+            method: "session.new_window".into(),
+            payload,
+        },
+    };
+    let _ = host.commands.send(cmd);
+}
+
+fn toggle_zoom(host: &HostConnection, snap: &Snapshot) {
+    let Some(session) = &snap.session_id else {
+        return;
+    };
+    let Some(block) = &snap.focused_block else {
+        return;
+    };
+    let _ = host.commands.send(HostCommand::Request {
+        method: "session.zoom_block".into(),
+        payload: json!({
+            "session_id": session,
+            "block_id": block,
+            "zoomed": !snap.zoomed,
+        }),
+    });
+}
+
+fn send_close(host: &HostConnection, confirm: CloseConfirm) {
+    let (kind, payload) = match confirm {
+        CloseConfirm::Pane { session, block } => (
+            HumanClose::Pane,
+            json!({"session_id": session, "block_id": block}),
+        ),
+        CloseConfirm::Tab {
+            session, window, ..
+        } => (
+            HumanClose::Tab,
+            json!({"session_id": session, "window_id": window}),
+        ),
+    };
+    let _ = host.commands.send(HostCommand::Close {
+        kind,
+        payload,
+        epoch: None,
+        undo_for_secs: None,
+    });
+}
+
+fn select_tab(host: &HostConnection, snap: &Snapshot, index: usize) {
+    let Some(session) = &snap.session_id else {
+        return;
+    };
+    if let Some(tab) = snap.tabs.get(index) {
+        let _ = host.commands.send(HostCommand::Request {
+            method: "session.focus_window".into(),
+            payload: json!({"session_id": session, "window_id": tab.id}),
+        });
+    }
+}
+
+fn focus_neighbour(host: &HostConnection, snap: &Snapshot, dir_idx: usize) {
+    let Some(session) = &snap.session_id else {
+        return;
+    };
+    if let Some(target) = snap.neighbours.get(dir_idx).and_then(|n| n.as_ref()) {
+        let _ = host.commands.send(HostCommand::Request {
+            method: "session.focus_block".into(),
+            payload: json!({"session_id": session, "block_id": target}),
+        });
+    }
+}
+
+fn cycle_tab(host: &HostConnection, snap: &Snapshot, delta: isize) {
+    let Some(session) = &snap.session_id else {
+        return;
+    };
+    if snap.tabs.len() <= 1 {
+        return;
+    }
+    let current = snap.tabs.iter().position(|t| t.active).unwrap_or(0) as isize;
+    let len = snap.tabs.len() as isize;
+    let next = ((current + delta).rem_euclid(len)) as usize;
+    if let Some(tab) = snap.tabs.get(next) {
+        let _ = host.commands.send(HostCommand::Request {
+            method: "session.focus_window".into(),
+            payload: json!({"session_id": session, "window_id": tab.id}),
+        });
+    }
+}
+
+fn cycle_pane(host: &HostConnection, snap: &Snapshot) {
+    let Some(session) = &snap.session_id else {
+        return;
+    };
+    if snap.panes.len() <= 1 {
+        return;
+    }
+    let current = snap
+        .focused_block
+        .as_deref()
+        .and_then(|id| snap.panes.iter().position(|p| p.block_id == id))
+        .unwrap_or(0);
+    let next = (current + 1) % snap.panes.len();
+    if let Some(pane) = snap.panes.get(next) {
+        let _ = host.commands.send(HostCommand::Request {
+            method: "session.focus_block".into(),
+            payload: json!({"session_id": session, "block_id": pane.block_id}),
+        });
+    }
+}
+
+pub(crate) fn handle_mouse(
+    host: &HostConnection,
+    snap: &Snapshot,
+    state: &mut TuiState,
+    mouse: MouseEvent,
+) {
+    if let Some(menu) = state.tab_menu.take() {
+        if menu.renaming.is_some() {
+            state.tab_menu = Some(menu);
+            return;
+        }
+        let p = menu.popup;
+        let inside = mouse.column >= p.x
+            && mouse.column < p.right()
+            && mouse.row >= p.y
+            && mouse.row < p.bottom();
+        if inside && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+            if mouse.row > p.y && mouse.row + 1 < p.bottom() {
+                let idx = (mouse.row - p.y - 1) as usize;
+                execute_tab_menu_action(host, snap, state, menu, idx);
+            } else {
+                state.tab_menu = Some(menu);
+            }
+        } else if !matches!(mouse.kind, MouseEventKind::Down(_)) {
+            state.tab_menu = Some(menu);
+        }
+        return;
+    }
+
+    if state.has_overlay() {
+        return;
+    }
+
+    if let Some(hit) = state
+        .last_tab_hits
+        .iter()
+        .find(|h| {
+            mouse.column >= h.rect.x
+                && mouse.column < h.rect.right()
+                && mouse.row >= h.rect.y
+                && mouse.row < h.rect.bottom()
+        })
+        .cloned()
+    {
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let _ = host.commands.send(HostCommand::Request {
+                    method: "session.focus_window".into(),
+                    payload: json!({"session_id": hit.session, "window_id": hit.window}),
+                });
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                open_tab_menu(
+                    state,
+                    hit.session,
+                    hit.window,
+                    hit.label,
+                    mouse.column,
+                    mouse.row,
+                );
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    if let Some(sb) = state.last_sidebar_rect
+        && mouse.column >= sb.x
+        && mouse.column < sb.right()
+        && mouse.row >= sb.y
+        && mouse.row < sb.bottom()
+    {
+        if matches!(
+            mouse.kind,
+            MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
+        ) {
+            state.sidebar_focused = true;
+            if mouse.row > sb.y && mouse.row + 1 < sb.bottom() {
+                let rel_row = (mouse.row - sb.y - 1) as usize;
+                let idx = state.sidebar_list.offset() + rel_row;
+                if idx < state.last_sidebar_rows.len() {
+                    state.sidebar_list.select(Some(idx));
+                    if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right)) {
+                        if let Some(row) = state.last_sidebar_rows.get(idx).cloned()
+                            && let SidebarAction::SelectTab { session, window } = row.action
+                        {
+                            let label = row
+                                .label
+                                .trim()
+                                .split_once(':')
+                                .map_or_else(|| row.label.trim().to_string(), |(_, r)| r.to_string());
+                            open_tab_menu(state, session, window, label, mouse.column, mouse.row);
+                        }
+                    } else {
+                        activate_sidebar_row(host, snap, state, idx);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+        state.sidebar_focused = false;
+    }
+    let Some(session) = &snap.session_id else {
+        return;
+    };
+    let target = state
+        .last_rects
+        .iter()
+        .find(|(_, r)| {
+            mouse.column >= r.x
+                && mouse.column < r.right()
+                && mouse.row >= r.y
+                && mouse.row < r.bottom()
+        })
+        .map(|(id, r)| (id.clone(), *r));
+
+    let Some((block_id, rect)) = target else {
+        return;
+    };
+
+    let rel_x = mouse.column.saturating_sub(rect.x);
+    let rel_y = mouse.row.saturating_sub(rect.y);
+
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            if snap.focused_block.as_deref() != Some(block_id.as_str()) {
+                let _ = host.commands.send(HostCommand::Request {
+                    method: "session.focus_block".into(),
+                    payload: json!({"session_id": session, "block_id": block_id}),
+                });
+            }
+            let _ = host.commands.send(HostCommand::Terminal {
+                session: session.clone(),
+                block: block_id,
+                command: Command::Mouse(json!({
+                    "action": "press",
+                    "button": "left",
+                    "x": rel_x,
+                    "y": rel_y,
+                    "mods": mods_string(mouse.modifiers),
+                })),
+            });
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            let _ = host.commands.send(HostCommand::Terminal {
+                session: session.clone(),
+                block: block_id,
+                command: Command::Mouse(json!({
+                    "action": "release",
+                    "button": "left",
+                    "x": rel_x,
+                    "y": rel_y,
+                    "mods": mods_string(mouse.modifiers),
+                })),
+            });
+        }
+        MouseEventKind::ScrollUp => {
+            let mouse_tracking = snap
+                .panes
+                .iter()
+                .find(|p| p.block_id == block_id)
+                .and_then(|p| p.frame.as_ref())
+                .is_some_and(|f| f.mouse_tracking);
+            let command = if mouse_tracking {
+                Command::Wheel(json!({
+                    "x": rel_x,
+                    "y": rel_y,
+                    "delta_x": 0,
+                    "delta_y": -3,
+                }))
+            } else {
+                Command::Scroll(-3)
+            };
+            let _ = host.commands.send(HostCommand::Terminal {
+                session: session.clone(),
+                block: block_id,
+                command,
+            });
+        }
+        MouseEventKind::ScrollDown => {
+            let mouse_tracking = snap
+                .panes
+                .iter()
+                .find(|p| p.block_id == block_id)
+                .and_then(|p| p.frame.as_ref())
+                .is_some_and(|f| f.mouse_tracking);
+            let command = if mouse_tracking {
+                Command::Wheel(json!({
+                    "x": rel_x,
+                    "y": rel_y,
+                    "delta_x": 0,
+                    "delta_y": 3,
+                }))
+            } else {
+                Command::Scroll(3)
+            };
+            let _ = host.commands.send(HostCommand::Terminal {
+                session: session.clone(),
+                block: block_id,
+                command,
+            });
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn send_key_to_focused(host: &HostConnection, snap: &Snapshot, key: KeyEvent) {
+    let Some(session) = &snap.session_id else {
+        return;
+    };
+    let Some(block) = &snap.focused_block else {
+        return;
+    };
+    if let KeyCode::Char(c) = key.code
+        && !c.is_ascii()
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+    {
+        if key.kind != KeyEventKind::Release {
+            let _ = host.commands.send(HostCommand::Terminal {
+                session: session.clone(),
+                block: block.clone(),
+                command: Command::Paste(c.to_string()),
+            });
+        }
+        return;
+    }
+    let Some(payload) = crossterm_key_payload(key) else {
+        return;
+    };
+    let _ = host.commands.send(HostCommand::Terminal {
+        session: session.clone(),
+        block: block.clone(),
+        command: Command::Key(payload),
+    });
+}
+
+fn crossterm_key_payload(key: KeyEvent) -> Option<serde_json::Value> {
+    let (name, text) = match key.code {
+        KeyCode::Enter => ("enter".to_owned(), "\n".to_owned()),
+        KeyCode::Tab => ("tab".to_owned(), "\t".to_owned()),
+        KeyCode::BackTab => ("tab".to_owned(), String::new()),
+        KeyCode::Backspace => ("backspace".to_owned(), String::new()),
+        KeyCode::Delete => ("delete".to_owned(), String::new()),
+        KeyCode::Esc => ("escape".to_owned(), String::new()),
+        KeyCode::Left => ("arrow_left".to_owned(), String::new()),
+        KeyCode::Right => ("arrow_right".to_owned(), String::new()),
+        KeyCode::Up => ("arrow_up".to_owned(), String::new()),
+        KeyCode::Down => ("arrow_down".to_owned(), String::new()),
+        KeyCode::Home => ("home".to_owned(), String::new()),
+        KeyCode::End => ("end".to_owned(), String::new()),
+        KeyCode::PageUp => ("page_up".to_owned(), String::new()),
+        KeyCode::PageDown => ("page_down".to_owned(), String::new()),
+        KeyCode::Insert => ("insert".to_owned(), String::new()),
+        KeyCode::F(n) => (format!("f{n}"), String::new()),
+        KeyCode::Char(c) => {
+            let name = char_key_name(c)?;
+            let plain = !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER);
+            let text = if plain || key.modifiers.contains(KeyModifiers::CONTROL) {
+                c.to_string()
+            } else {
+                String::new()
+            };
+            (name, text)
+        }
+        _ => return None,
+    };
+
+    let mut mods = key.modifiers;
+    if key.code == KeyCode::BackTab {
+        mods |= KeyModifiers::SHIFT;
+    }
+
+    let action = match key.kind {
+        KeyEventKind::Press => "press",
+        KeyEventKind::Repeat => "repeat",
+        KeyEventKind::Release => "release",
+    };
+    let text = if key.kind == KeyEventKind::Release {
+        String::new()
+    } else {
+        text
+    };
+
+    Some(json!({
+        "key": name,
+        "mods": mods_string(mods),
+        "text": text,
+        "action": action,
+        "composing": false,
+    }))
+}
+
+fn char_key_name(c: char) -> Option<String> {
+    let lower = c.to_ascii_lowercase();
+    Some(match lower {
+        'a'..='z' => format!("key_{lower}"),
+        '0' | ')' => "digit_0".into(),
+        '1' | '!' => "digit_1".into(),
+        '2' | '@' => "digit_2".into(),
+        '3' | '#' => "digit_3".into(),
+        '4' | '$' => "digit_4".into(),
+        '5' | '%' => "digit_5".into(),
+        '6' | '^' => "digit_6".into(),
+        '7' | '&' => "digit_7".into(),
+        '8' | '*' => "digit_8".into(),
+        '9' | '(' => "digit_9".into(),
+        '-' | '_' => "minus".into(),
+        '=' | '+' => "equal".into(),
+        '[' | '{' => "bracket_left".into(),
+        ']' | '}' => "bracket_right".into(),
+        '\\' | '|' => "backslash".into(),
+        ';' | ':' => "semicolon".into(),
+        '\'' | '"' => "quote".into(),
+        ',' | '<' => "comma".into(),
+        '.' | '>' => "period".into(),
+        '/' | '?' => "slash".into(),
+        '`' | '~' => "backquote".into(),
+        ' ' => "space".into(),
+        _ => return None,
+    })
+}
+
+fn mods_string(mods: KeyModifiers) -> String {
+    [
+        (mods.contains(KeyModifiers::SHIFT), "shift"),
+        (mods.contains(KeyModifiers::CONTROL), "ctrl"),
+        (mods.contains(KeyModifiers::ALT), "alt"),
+        (mods.contains(KeyModifiers::SUPER), "super"),
+    ]
+    .into_iter()
+    .filter_map(|(on, name)| on.then_some(name))
+    .collect::<Vec<_>>()
+    .join("+")
+}
+
+pub(crate) fn copy_to_clipboard_osc52(text: &str) {
+    let encoded = BASE64.encode(text.as_bytes());
+    let mut stdout = io::stdout();
+    let _ = write!(stdout, "\x1b]52;c;{encoded}\x07");
+    let _ = stdout.flush();
+}
+
+pub(crate) fn sync_terminal_chrome(snap: &Snapshot, state: &mut TuiState) {
+    let active_tab = snap.tabs.iter().find(|t| t.active).map(|t| t.label.as_str());
+    let title = match active_tab {
+        Some(tab) => format!("[{}] {} - {}", state.current_host_label, snap.session_label, tab),
+        None => format!("[{}] {}", state.current_host_label, snap.session_label),
+    };
+    if title != state.last_title {
+        state.last_title = title.clone();
+        let mut stdout = io::stdout();
+        let _ = execute!(stdout, SetTitle(title));
+    }
+
+    let focused_cursor = if state.settings.terminal.cursor_force {
+        let shape = match state.settings.terminal.cursor_style {
+            RexCursorStyle::Block => CursorShape::Block,
+            RexCursorStyle::Bar => CursorShape::Bar,
+            RexCursorStyle::Underline => CursorShape::Underline,
+        };
+        Some((shape, false))
+    } else {
+        snap.panes
+            .iter()
+            .find(|p| p.focused)
+            .and_then(|p| p.frame.as_ref())
+            .map(|f| (f.cursor_shape, f.cursor_steady))
+    };
+    if focused_cursor != state.last_cursor_style {
+        state.last_cursor_style = focused_cursor;
+        if let Some((shape, steady)) = focused_cursor {
+            let style = match (shape, steady) {
+                (CursorShape::Bar, true) => SetCursorStyle::SteadyBar,
+                (CursorShape::Bar, false) => SetCursorStyle::BlinkingBar,
+                (CursorShape::Underline, true) => SetCursorStyle::SteadyUnderScore,
+                (CursorShape::Underline, false) => SetCursorStyle::BlinkingUnderScore,
+                (CursorShape::Block | CursorShape::Hollow, true) => SetCursorStyle::SteadyBlock,
+                (CursorShape::Block | CursorShape::Hollow, false) => SetCursorStyle::BlinkingBlock,
+            };
+            let mut stdout = io::stdout();
+            let _ = execute!(stdout, style);
+        }
+    }
+}
+
+fn scroll_focused(host: &HostConnection, snap: &Snapshot, delta: isize) {
+    let (Some(session), Some(block)) = (&snap.session_id, &snap.focused_block) else {
+        return;
+    };
+    let _ = host.commands.send(HostCommand::Terminal {
+        session: session.clone(),
+        block: block.clone(),
+        command: Command::Scroll(delta),
+    });
+}
+
+fn enter_search(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, editing: bool) {
+    let (Some(session), Some(block)) = (&snap.session_id, &snap.focused_block) else {
+        return;
+    };
+    if let Some(prev) = &state.search
+        && (prev.session != *session || prev.block != *block)
+    {
+        let _ = host.commands.send(HostCommand::Terminal {
+            session: prev.session.clone(),
+            block: prev.block.clone(),
+            command: Command::Search(String::new()),
+        });
+    }
+    state.search = Some(SearchState {
+        session: session.clone(),
+        block: block.clone(),
+        query: String::new(),
+        editing,
+    });
+}
+
+fn handle_search_edit_key(host: &HostConnection, state: &mut TuiState, key: KeyEvent) {
+    let Some(search) = &mut state.search else {
+        return;
+    };
+    match key.code {
+        KeyCode::Esc => {
+            let _ = host.commands.send(HostCommand::Terminal {
+                session: search.session.clone(),
+                block: search.block.clone(),
+                command: Command::Search(String::new()),
+            });
+            state.search = None;
+        }
+        KeyCode::Enter => {
+            search.editing = false;
+            if state.copy_mode.is_some() {
+                let session = search.session.clone();
+                let block = search.block.clone();
+                let _ = host.commands.send(HostCommand::Terminal {
+                    session,
+                    block,
+                    command: Command::SearchStep(false),
+                });
+            }
+        }
+        KeyCode::Backspace => {
+            search.query.pop();
+            let _ = host.commands.send(HostCommand::Terminal {
+                session: search.session.clone(),
+                block: search.block.clone(),
+                command: Command::Search(search.query.clone()),
+            });
+        }
+        KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+            search.query.push(c);
+            let _ = host.commands.send(HostCommand::Terminal {
+                session: search.session.clone(),
+                block: search.block.clone(),
+                command: Command::Search(search.query.clone()),
+            });
+        }
+        _ => {}
+    }
+}
+
+fn enter_copy_mode(host: &HostConnection, snap: &Snapshot, state: &mut TuiState) {
+    let (Some(session), Some(block)) = (&snap.session_id, &snap.focused_block) else {
+        return;
+    };
+    let Some(pane) = snap.panes.iter().find(|p| p.block_id == *block) else {
+        return;
+    };
+    let epoch = state.next_copy_epoch;
+    state.next_copy_epoch += 1;
+    let cm = CopyModeState {
+        session: session.clone(),
+        block: block.clone(),
+        epoch,
+        revision: 1,
+        count_buf: String::new(),
+        pending_g: false,
+    };
+    let multi = snap.panes.len() > 1;
+    let rows = pane_content_rect(pane, multi).height.max(1);
+    let _ = host.commands.send(HostCommand::Terminal {
+        session: cm.session.clone(),
+        block: cm.block.clone(),
+        command: Command::CopyMode(CopyModeInput {
+            generation: pane.restore_generation,
+            epoch: cm.epoch,
+            revision: cm.revision,
+            visible_rows: Some(rows),
+            op: CopyModeOp::Begin,
+        }),
+    });
+    state.copy_mode = Some(cm);
+}
+
+fn send_copy_op(host: &HostConnection, snap: &Snapshot, cm: &mut CopyModeState, op: CopyModeOp) {
+    let Some(pane) = snap.panes.iter().find(|p| p.block_id == cm.block) else {
+        return;
+    };
+    cm.revision += 1;
+    let multi = snap.panes.len() > 1;
+    let rows = pane_content_rect(pane, multi).height.max(1);
+    let _ = host.commands.send(HostCommand::Terminal {
+        session: cm.session.clone(),
+        block: cm.block.clone(),
+        command: Command::CopyMode(CopyModeInput {
+            generation: pane.restore_generation,
+            epoch: cm.epoch,
+            revision: cm.revision,
+            visible_rows: Some(rows),
+            op,
+        }),
+    });
+}
+
+fn handle_copy_mode_key(
+    host: &HostConnection,
+    snap: &Snapshot,
+    state: &mut TuiState,
+    key: KeyEvent,
+) {
+    let Some(mut cm) = state.copy_mode.take() else {
+        return;
+    };
+    let take_count = |cm: &mut CopyModeState| -> u32 {
+        if cm.count_buf.is_empty() {
+            1
+        } else {
+            let c = cm.count_buf.parse::<u32>().unwrap_or(1).max(1);
+            cm.count_buf.clear();
+            c
+        }
+    };
+
+    if cm.pending_g {
+        cm.pending_g = false;
+        if key.code == KeyCode::Char('g') {
+            let op = if cm.count_buf.is_empty() {
+                CopyModeOp::Move {
+                    motion: CopyMotion::Top,
+                    count: 1,
+                }
+            } else {
+                let line = cm.count_buf.parse::<usize>().unwrap_or(1).max(1);
+                cm.count_buf.clear();
+                CopyModeOp::Move {
+                    motion: CopyMotion::LineNumber(line),
+                    count: 1,
+                }
+            };
+            send_copy_op(host, snap, &mut cm, op);
+            state.copy_mode = Some(cm);
+            return;
+        }
+    }
+
+    match key.code {
+        KeyCode::Char('q') => {
+            send_copy_op(host, snap, &mut cm, CopyModeOp::End);
+            return;
+        }
+        KeyCode::Esc => {
+            let has_sel = snap
+                .panes
+                .iter()
+                .find(|p| p.block_id == cm.block)
+                .and_then(|p| p.frame.as_ref())
+                .and_then(|f| f.copy)
+                .is_some_and(|c| c.unit.is_some());
+            if has_sel {
+                send_copy_op(host, snap, &mut cm, CopyModeOp::ClearSelection);
+                state.copy_mode = Some(cm);
+            } else {
+                send_copy_op(host, snap, &mut cm, CopyModeOp::End);
+            }
+            return;
+        }
+        KeyCode::Char('g') => {
+            cm.pending_g = true;
+        }
+        KeyCode::Char('G') => {
+            let op = if cm.count_buf.is_empty() {
+                CopyModeOp::Move {
+                    motion: CopyMotion::Bottom,
+                    count: 1,
+                }
+            } else {
+                let line = cm.count_buf.parse::<usize>().unwrap_or(1).max(1);
+                cm.count_buf.clear();
+                CopyModeOp::Move {
+                    motion: CopyMotion::LineNumber(line),
+                    count: 1,
+                }
+            };
+            send_copy_op(host, snap, &mut cm, op);
+        }
+        KeyCode::Char(d @ '1'..='9') => {
+            if cm.count_buf.len() < 4 {
+                cm.count_buf.push(d);
+            }
+        }
+        KeyCode::Char('0') if !cm.count_buf.is_empty() => {
+            if cm.count_buf.len() < 4 {
+                cm.count_buf.push('0');
+            }
+        }
+        KeyCode::Char('0') => {
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::LineStart,
+                    count: 1,
+                },
+            );
+        }
+        KeyCode::Char('^') => {
+            cm.count_buf.clear();
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::FirstNonBlank,
+                    count: 1,
+                },
+            );
+        }
+        KeyCode::Char('$') => {
+            cm.count_buf.clear();
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::LineEnd,
+                    count: 1,
+                },
+            );
+        }
+        KeyCode::Char('h') | KeyCode::Left => {
+            let count = take_count(&mut cm);
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::Left,
+                    count,
+                },
+            );
+        }
+        KeyCode::Char('j') | KeyCode::Down => {
+            let count = take_count(&mut cm);
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::Down,
+                    count,
+                },
+            );
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            let count = take_count(&mut cm);
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::Up,
+                    count,
+                },
+            );
+        }
+        KeyCode::Char('l') | KeyCode::Right => {
+            let count = take_count(&mut cm);
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::Right,
+                    count,
+                },
+            );
+        }
+        KeyCode::Char('w') => {
+            let count = take_count(&mut cm);
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::WordForward,
+                    count,
+                },
+            );
+        }
+        KeyCode::Char('b') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            let count = take_count(&mut cm);
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::WordBackward,
+                    count,
+                },
+            );
+        }
+        KeyCode::Char('e') => {
+            let count = take_count(&mut cm);
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::WordEnd,
+                    count,
+                },
+            );
+        }
+        KeyCode::Char('W') => {
+            let count = take_count(&mut cm);
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::BigWordForward,
+                    count,
+                },
+            );
+        }
+        KeyCode::Char('B') => {
+            let count = take_count(&mut cm);
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::BigWordBackward,
+                    count,
+                },
+            );
+        }
+        KeyCode::Char('E') => {
+            let count = take_count(&mut cm);
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::BigWordEnd,
+                    count,
+                },
+            );
+        }
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            let count = take_count(&mut cm);
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::HalfPageUp,
+                    count,
+                },
+            );
+        }
+        KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            let count = take_count(&mut cm);
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::HalfPageDown,
+                    count,
+                },
+            );
+        }
+        KeyCode::PageUp | KeyCode::Char('b')
+            if key.modifiers.contains(KeyModifiers::CONTROL) || key.code == KeyCode::PageUp =>
+        {
+            let count = take_count(&mut cm);
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::PageUp,
+                    count,
+                },
+            );
+        }
+        KeyCode::PageDown | KeyCode::Char('f')
+            if key.modifiers.contains(KeyModifiers::CONTROL) || key.code == KeyCode::PageDown =>
+        {
+            let count = take_count(&mut cm);
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::PageDown,
+                    count,
+                },
+            );
+        }
+        KeyCode::Char('H') => {
+            cm.count_buf.clear();
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::ViewportTop,
+                    count: 1,
+                },
+            );
+        }
+        KeyCode::Char('M') => {
+            cm.count_buf.clear();
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::ViewportMiddle,
+                    count: 1,
+                },
+            );
+        }
+        KeyCode::Char('L') => {
+            cm.count_buf.clear();
+            send_copy_op(
+                host,
+                snap,
+                &mut cm,
+                CopyModeOp::Move {
+                    motion: CopyMotion::ViewportBottom,
+                    count: 1,
+                },
+            );
+        }
+        KeyCode::Char('v') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            cm.count_buf.clear();
+            send_copy_op(host, snap, &mut cm, CopyModeOp::Select(CopyUnit::Block));
+        }
+        KeyCode::Char('v') => {
+            cm.count_buf.clear();
+            send_copy_op(host, snap, &mut cm, CopyModeOp::Select(CopyUnit::Char));
+        }
+        KeyCode::Char('V') => {
+            cm.count_buf.clear();
+            send_copy_op(host, snap, &mut cm, CopyModeOp::Select(CopyUnit::Line));
+        }
+        KeyCode::Char('o') => {
+            cm.count_buf.clear();
+            send_copy_op(host, snap, &mut cm, CopyModeOp::SwapEnds);
+        }
+        KeyCode::Char('y') | KeyCode::Enter => {
+            let has_sel = snap
+                .panes
+                .iter()
+                .find(|p| p.block_id == cm.block)
+                .and_then(|p| p.frame.as_ref())
+                .and_then(|f| f.copy)
+                .is_some_and(|c| c.unit.is_some());
+            if has_sel {
+                cm.count_buf.clear();
+                send_copy_op(host, snap, &mut cm, CopyModeOp::Yank);
+            } else {
+                let count = take_count(&mut cm);
+                send_copy_op(host, snap, &mut cm, CopyModeOp::YankLine { count });
+            }
+            send_copy_op(host, snap, &mut cm, CopyModeOp::End);
+            return;
+        }
+        KeyCode::Char('Y') => {
+            let count = take_count(&mut cm);
+            send_copy_op(host, snap, &mut cm, CopyModeOp::YankLine { count });
+            send_copy_op(host, snap, &mut cm, CopyModeOp::End);
+            return;
+        }
+        KeyCode::Char('/') => {
+            state.copy_mode = Some(cm);
+            enter_search(host, snap, state, true);
+            return;
+        }
+        KeyCode::Char('n') => {
+            if state.search.is_some() {
+                let _ = host.commands.send(HostCommand::Terminal {
+                    session: cm.session.clone(),
+                    block: cm.block.clone(),
+                    command: Command::SearchStep(true),
+                });
+                send_copy_op(host, snap, &mut cm, CopyModeOp::ToMatch);
+            }
+        }
+        KeyCode::Char('N') => {
+            if state.search.is_some() {
+                let _ = host.commands.send(HostCommand::Terminal {
+                    session: cm.session.clone(),
+                    block: cm.block.clone(),
+                    command: Command::SearchStep(false),
+                });
+                send_copy_op(host, snap, &mut cm, CopyModeOp::ToMatch);
+            }
+        }
+        _ => {}
+    }
+
+    state.copy_mode = Some(cm);
+}

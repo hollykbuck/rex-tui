@@ -1,0 +1,374 @@
+//! Terminal UI client for Rex servers.
+mod input;
+mod modals;
+mod render;
+mod snapshot;
+mod state;
+mod theme;
+mod ui;
+
+use anyhow::Result;
+use clap::Parser;
+use crossterm::{
+    cursor::SetCursorStyle,
+    event::{
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+        PushKeyboardEnhancementFlags,
+    },
+    execute,
+    terminal::{
+        EnterAlternateScreen, LeaveAlternateScreen, SetTitle, disable_raw_mode, enable_raw_mode,
+        supports_keyboard_enhancement,
+    },
+};
+use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect};
+use rex_rune::{
+    connection::{Command, HostCommand, HostConnection, NewSession},
+    hosts::canonical_endpoint,
+    settings::Settings,
+};
+use serde_json::json;
+use std::{
+    io::{self, Stdout},
+    time::{Duration, Instant},
+};
+
+use crate::{
+    input::{copy_to_clipboard_osc52, handle_key, handle_mouse, send_key_to_focused, sync_terminal_chrome},
+    render::{build_sidebar_rows, render},
+    snapshot::{capture_snapshot, compute_layout, sync_pane_sizes},
+    state::{
+        Args, CliCommand, TuiConfig, TuiState, build_base_hosts, parse_prefix_spec,
+        resolve_initial_host,
+    },
+    theme::resolve_set_theme,
+};
+
+struct TerminalGuard {
+    keyboard_enhanced: bool,
+}
+
+impl TerminalGuard {
+    fn enter(mouse_capture: bool) -> Result<Self> {
+        enable_raw_mode()?;
+        let mut stdout = io::stdout();
+        execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
+        if mouse_capture {
+            execute!(stdout, EnableMouseCapture)?;
+        }
+        let keyboard_enhanced = supports_keyboard_enhancement().unwrap_or(false)
+            && execute!(
+                stdout,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::REPORT_EVENT_TYPES)
+            )
+            .is_ok();
+        Ok(Self { keyboard_enhanced })
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let mut stdout = io::stdout();
+        if self.keyboard_enhanced {
+            let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+        }
+        let _ = execute!(
+            stdout,
+            SetCursorStyle::DefaultUserShape,
+            SetTitle(""),
+            DisableMouseCapture,
+            DisableBracketedPaste,
+            LeaveAlternateScreen
+        );
+        let _ = disable_raw_mode();
+    }
+}
+
+fn run_list_mode(endpoint: &str, host_label: &str, json_output: bool) -> Result<()> {
+    let host = HostConnection::spawn(endpoint.to_string(), None, None, None, false, None);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut connected_at: Option<Instant> = None;
+
+    loop {
+        let (connected, status, sessions_snapshot) = {
+            let model = host.model.lock().expect("host model");
+            let list: Vec<(String, String, usize, bool)> = model
+                .sessions
+                .iter()
+                .map(|s| {
+                    let windows = model
+                        .views
+                        .get(&s.session_id)
+                        .map_or(0, |v| v.windows.len());
+                    let active = model.selected.as_deref() == Some(s.session_id.as_str());
+                    (
+                        s.session_id.clone(),
+                        if s.label.is_empty() {
+                            s.session_id.clone()
+                        } else {
+                            s.label.clone()
+                        },
+                        windows,
+                        active,
+                    )
+                })
+                .collect();
+            (model.connected, model.status.clone(), list)
+        };
+
+        if connected {
+            let since = *connected_at.get_or_insert_with(Instant::now);
+            if !sessions_snapshot.is_empty() || since.elapsed() >= Duration::from_millis(250) {
+                if json_output {
+                    let items: Vec<_> = sessions_snapshot
+                        .iter()
+                        .map(|(id, label, windows, active)| {
+                            json!({
+                                "session_id": id,
+                                "label": label,
+                                "windows": windows,
+                                "active": active,
+                            })
+                        })
+                        .collect();
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "host": host_label,
+                            "endpoint": endpoint,
+                            "sessions": items,
+                        }))?
+                    );
+                } else if sessions_snapshot.is_empty() {
+                    println!("No sessions on {host_label} ({endpoint})");
+                } else {
+                    println!("{:<18} {:<24} {}", "SESSION ID", "LABEL", "TABS");
+                    for (id, label, windows, active) in sessions_snapshot {
+                        let mark = if active { "*" } else { " " };
+                        println!("{mark}{:<17} {:<24} {}", id, label, windows);
+                    }
+                }
+                return Ok(());
+            }
+        }
+
+        if Instant::now() >= deadline {
+            anyhow::bail!("timed out connecting to {host_label} ({endpoint}): {status}");
+        }
+
+        let _ = host.wake.recv_timeout(Duration::from_millis(50));
+    }
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    let tui_config = TuiConfig::load();
+    let (settings, settings_path) =
+        Settings::load_default().unwrap_or_else(|_| (Settings::default(), Settings::path()));
+    let base_hosts = build_base_hosts(Some(&settings), &tui_config, args.endpoint.as_deref());
+    let (endpoint, host_label) = resolve_initial_host(&args, &base_hosts)?;
+
+    if args.list || matches!(args.cmd, Some(CliCommand::Ls)) {
+        return run_list_mode(&endpoint, &host_label, args.json);
+    }
+
+    let prefix_spec = args
+        .prefix
+        .or_else(|| {
+            std::env::var("REX_TUI_PREFIX")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .or_else(|| tui_config.prefix.clone())
+        .unwrap_or_else(|| "ctrl+b".into());
+    let prefix = parse_prefix_spec(&prefix_spec)?;
+
+    let create = args.new.map(|label| NewSession {
+        label: Some(label),
+        ..Default::default()
+    });
+
+    let _guard = TerminalGuard::enter(tui_config.mouse_capture)?;
+    let backend = CrosstermBackend::new(io::stdout());
+    let mut terminal = Terminal::new(backend)?;
+    terminal.clear()?;
+
+    let initial_session = args.session.or_else(|| {
+        if create.is_some() {
+            None
+        } else {
+            settings.sessions.get(&canonical_endpoint(&endpoint)).cloned()
+        }
+    });
+
+    let initial_theme = resolve_set_theme(&settings);
+    let mut host = HostConnection::spawn(
+        endpoint.clone(),
+        initial_session,
+        create,
+        args.block,
+        true,
+        initial_theme,
+    );
+    if settings.sync_shared_hosts {
+        let _ = host.commands.send(HostCommand::WatchSharedHosts);
+    }
+
+    let mut state = TuiState::new(
+        prefix,
+        tui_config,
+        settings,
+        settings_path,
+        base_hosts,
+        endpoint,
+        host_label,
+    );
+    let res = run_loop(&mut terminal, &mut host, &mut state);
+    drop(host);
+    res
+}
+
+fn run_loop(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    host: &mut HostConnection,
+    state: &mut TuiState,
+) -> Result<()> {
+    while !state.should_quit {
+        if let Some(target) = state.pending_switch.take() {
+            let saved_session = state
+                .settings
+                .sessions
+                .get(&canonical_endpoint(&target.endpoint))
+                .cloned();
+            let switch_theme = resolve_set_theme(&state.settings);
+            *host = HostConnection::spawn(
+                target.endpoint.clone(),
+                saved_session,
+                None,
+                None,
+                true,
+                switch_theme,
+            );
+            if state.settings.sync_shared_hosts {
+                let _ = host.commands.send(HostCommand::WatchSharedHosts);
+            }
+            state.settings.last_host = Some(target.endpoint.clone());
+            state.save_settings();
+            state.current_endpoint = target.endpoint;
+            state.current_host_label = target.label.clone();
+            state.last_sizes.clear();
+            state.last_rects.clear();
+            state.copy_mode = None;
+            state.search = None;
+            state.confirm_close = None;
+            state.session_picker = None;
+            state.host_switcher = None;
+            state.settings_modal = None;
+            state.help_open = false;
+            state.copy_notice = Some(format!("Switched to {}", target.label));
+        }
+
+        while host.wake.try_recv().is_ok() {}
+
+        let term_size = terminal.size()?;
+        let area = Rect::new(0, 0, term_size.width, term_size.height);
+        let show_bar = state.tui_config.show_status_bar
+            || state.prefix_active
+            || state.copy_mode.is_some()
+            || state.search.is_some()
+            || state.copy_notice.is_some();
+        let (sidebar_rect, pane_area, status_rect) = compute_layout(area, show_bar, state);
+        let snap = capture_snapshot(host, pane_area);
+        state.last_sidebar_rect = sidebar_rect;
+        state.last_sidebar_rows = if sidebar_rect.is_some() {
+            build_sidebar_rows(&snap, state)
+        } else {
+            Vec::new()
+        };
+        if state.last_sidebar_rows.is_empty() {
+            state.sidebar_list.select(None);
+        } else if state
+            .sidebar_list
+            .selected()
+            .is_none_or(|i| i >= state.last_sidebar_rows.len())
+        {
+            let active_idx = state
+                .last_sidebar_rows
+                .iter()
+                .position(|r| r.active)
+                .unwrap_or(0);
+            state.sidebar_list.select(Some(active_idx));
+        }
+
+        for yanked in &snap.yanked_texts {
+            copy_to_clipboard_osc52(yanked);
+            state.copy_notice = Some(format!("Copied {} chars", yanked.chars().count()));
+        }
+        if let Some(cm) = &state.copy_mode
+            && snap
+                .panes
+                .iter()
+                .find(|p| p.block_id == cm.block)
+                .is_some_and(|p| p.copy_ended_epoch >= cm.epoch)
+        {
+            state.copy_mode = None;
+        }
+
+        sync_pane_sizes(host, &snap.panes, &mut state.last_sizes);
+        state.last_rects = snap
+            .panes
+            .iter()
+            .map(|p| (p.block_id.clone(), p.rect))
+            .collect();
+
+        let endpoint_display = state.current_endpoint.clone();
+        terminal.draw(|f| {
+            render(
+                f,
+                &snap,
+                &endpoint_display,
+                state,
+                sidebar_rect,
+                pane_area,
+                status_rect,
+            )
+        })?;
+        sync_terminal_chrome(&snap, state);
+
+        if event::poll(Duration::from_millis(25))? {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Release => {
+                    if !state.prefix_active
+                        && !state.has_overlay()
+                        && state.copy_mode.is_none()
+                        && !state.search.as_ref().is_some_and(|s| s.editing)
+                    {
+                        send_key_to_focused(host, &snap, key);
+                    }
+                }
+                Event::Key(key) => {
+                    handle_key(host, &snap, state, key);
+                }
+                Event::Paste(text) => {
+                    if !state.has_overlay()
+                        && let Some(block) = &snap.focused_block
+                        && let Some(session) = &snap.session_id
+                    {
+                        let _ = host.commands.send(HostCommand::Terminal {
+                            session: session.clone(),
+                            block: block.clone(),
+                            command: Command::Paste(text),
+                        });
+                    }
+                }
+                Event::Mouse(mouse) => {
+                    handle_mouse(host, &snap, state, mouse);
+                }
+                Event::Resize(_, _) => {}
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
