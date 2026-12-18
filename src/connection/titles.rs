@@ -22,6 +22,19 @@ pub struct Place {
     pub shell: Option<u64>,
 }
 
+fn is_windows_path(dir: &str) -> bool {
+    let bytes = dir.as_bytes();
+    dir.starts_with("\\\\")
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/'))
+}
+
+pub(super) fn is_abs_path(dir: &str) -> bool {
+    dir.starts_with('/') || is_windows_path(dir)
+}
+
 impl Place {
     pub fn parse(process: &Value) -> Self {
         // The foreground, then what it runs under, nearest first, ending with the process the
@@ -33,7 +46,7 @@ impl Place {
         let path = |value: &Value| {
             value
                 .as_str()
-                .filter(|dir| dir.starts_with('/'))
+                .filter(|dir| is_abs_path(dir))
                 .map(str::to_owned)
         };
         // A reply names the terminal's process outright. An event leaves the chain to say,
@@ -82,15 +95,26 @@ fn is_shell(name: &str) -> bool {
 /// label cut at its end loses the folder the program is in, the part worth reading.
 const DIRECTORY_ROOM: usize = 24;
 
+fn strip_home_prefix<'a>(cwd: &'a str, home: &str) -> Option<&'a str> {
+    if is_windows_path(cwd) {
+        let len = home.len();
+        (cwd.len() >= len && cwd.is_char_boundary(len) && cwd[..len].eq_ignore_ascii_case(home))
+            .then(|| &cwd[len..])
+    } else {
+        cwd.strip_prefix(home)
+    }
+}
+
 /// A directory as a title shows it: `home` as `~`, and of a long path only as many of its
 /// last folders as fit, after `…/`.
 pub fn directory(cwd: &str, home: Option<&str>) -> String {
+    let sep = if cwd.contains('\\') { '\\' } else { '/' };
     let home = home
-        .map(|h| h.trim_end_matches('/'))
+        .map(|h| h.trim_end_matches(['/', '\\']))
         .filter(|h| !h.is_empty());
-    let dir = match home.and_then(|h| cwd.strip_prefix(h)) {
+    let dir = match home.and_then(|h| strip_home_prefix(cwd, h)) {
         Some("") => "~".to_owned(),
-        Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+        Some(rest) if rest.starts_with('/') || rest.starts_with('\\') => format!("~{rest}"),
         _ => cwd.to_owned(),
     };
     if dir.chars().count() <= DIRECTORY_ROOM {
@@ -99,7 +123,7 @@ pub fn directory(cwd: &str, home: Option<&str>) -> String {
     // The last folder always shows, however long: the tab truncates it if it must.
     let mut kept = Vec::new();
     let mut used = 1;
-    for folder in dir.rsplit('/').filter(|f| !f.is_empty()) {
+    for folder in dir.rsplit(['/', '\\']).filter(|f| !f.is_empty()) {
         used += 1 + folder.chars().count();
         if !kept.is_empty() && used > DIRECTORY_ROOM {
             break;
@@ -107,7 +131,8 @@ pub fn directory(cwd: &str, home: Option<&str>) -> String {
         kept.push(folder);
     }
     kept.reverse();
-    format!("…/{}", kept.join("/"))
+    let sep_str = sep.to_string();
+    format!("…{sep}{}", kept.join(&sep_str))
 }
 
 impl HostModel {
@@ -363,6 +388,17 @@ mod tests {
         assert_eq!(directory("/home/u/rex", Some("/home/u/")), "~/rex");
         assert_eq!(directory("/home/user2/rex", home), "/home/user2/rex");
         assert_eq!(directory("/srv/app", home), "/srv/app");
+
+        let win_home = Some(r"C:\Users\u");
+        assert_eq!(directory(r"C:\Users\u", win_home), "~");
+        assert_eq!(directory(r"c:\users\u\rex", Some(r"C:\Users\u\")), r"~\rex");
+        assert_eq!(
+            directory(r"C:\Users\u\code\github.com\hollykbuck\herdr", win_home),
+            r"…\hollykbuck\herdr"
+        );
+        assert!(super::is_abs_path(r"C:\Users\u"));
+        assert!(super::is_abs_path(r"\\server\share\dir"));
+        assert!(!super::is_abs_path("relative\\dir"));
         assert_eq!(directory("/home/u/rex", None), "/home/u/rex");
         assert_eq!(
             directory("/", Some("/")),

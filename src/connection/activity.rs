@@ -305,7 +305,7 @@ pub fn shell_dir(process: &Value) -> Option<String> {
     }
     shell["cwd"]
         .as_str()
-        .filter(|dir| dir.starts_with('/'))
+        .filter(|dir| super::titles::is_abs_path(dir))
         .map(str::to_owned)
 }
 
