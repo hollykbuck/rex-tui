@@ -108,6 +108,7 @@ pub(crate) struct Snapshot {
     /// Neighbour block IDs in order: [Left, Down, Up, Right].
     pub(crate) neighbours: [Option<String>; 4],
     pub(crate) yanked_texts: Vec<String>,
+    pub(crate) clipboard_text: Option<String>,
     pub(crate) notices: Vec<DesktopNotice>,
     pub(crate) bells: Vec<(String, String)>,
     pub(crate) picker_sessions: Vec<PickerSessionEntry>,
@@ -122,6 +123,7 @@ pub(crate) fn capture_snapshot(
     let mut model = host.model.lock().expect("host model");
     let notices = std::mem::take(&mut model.notices);
     let bells = std::mem::take(&mut model.bells);
+    let clipboard_text = model.clipboard.take().map(|copy| copy.text);
     let connected = model.connected;
     let status = model.status.clone();
     let notice = model.notice.clone();
@@ -368,6 +370,7 @@ pub(crate) fn capture_snapshot(
         zoomed,
         neighbours,
         yanked_texts,
+        clipboard_text,
         notices,
         bells,
         picker_sessions,

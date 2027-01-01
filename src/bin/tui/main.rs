@@ -341,6 +341,13 @@ fn run_loop(
             }
         }
 
+        if let Some(text) = &snap.clipboard_text {
+            copy_to_clipboard_osc52(text);
+            let msg = format!("Copied {} chars", text.chars().count());
+            state.push_toast("Clipboard", msg.clone(), ToastLevel::Success);
+            state.copy_notice = Some(msg);
+        }
+
         for yanked in &snap.yanked_texts {
             copy_to_clipboard_osc52(yanked);
             let msg = format!("Copied {} chars", yanked.chars().count());
