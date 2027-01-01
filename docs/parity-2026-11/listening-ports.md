@@ -201,9 +201,10 @@ the opener, exactly once, and both PTYs received exactly the two markers.
 On Linux and macOS, **Forward** starts a separate OpenSSH process for a TCP port
 reported on `127.0.0.1` or `0.0.0.0` on an `ssh://` host. Both ends use
 `127.0.0.1`. The local port defaults to the remote one (plus 10000 below 1024).
-If busy, the OS picks a free port. The row shows the assigned address once the
-listener accepts a connection and SSH stays up. That check can reach the remote
-service. It sends no application data and does not imply that HTTP works.
+If busy, the OS picks a free port. On Linux and macOS, the row shows the assigned
+address once the spawned OpenSSH process owns the listening loopback socket and
+stays up, without opening a probe TCP connection to the remote service. Other
+targets fall back to a loopback connection check.
 **Open** requests `http://127.0.0.1:<local>` only when clicked or chosen by keyboard.
 Other programs on this computer can also connect to the local listener.
 
