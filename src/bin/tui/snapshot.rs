@@ -537,12 +537,30 @@ pub(crate) fn sync_pane_sizes(
     }
 }
 
-pub(crate) fn compute_layout(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LayoutAreas {
+    pub(crate) tab_bar: Option<Rect>,
+    pub(crate) sidebar: Option<Rect>,
+    pub(crate) panes: Rect,
+    pub(crate) status_bar: Option<Rect>,
+}
+
+pub(crate) fn compute_layout(area: Rect, show_bar: bool, state: &TuiState) -> LayoutAreas {
+    compute_layout_areas(
+        area,
+        show_bar,
+        state.settings.sidebar_open,
+        state.tui_config.sidebar_width,
+    )
+}
+
+fn compute_layout_areas(
     area: Rect,
     show_bar: bool,
-    state: &TuiState,
-) -> (Option<Rect>, Rect, Option<Rect>) {
-    let (body_area, status_rect) = if show_bar && area.height > 1 {
+    sidebar_open: bool,
+    sidebar_width: u16,
+) -> LayoutAreas {
+    let (body_area, status_bar) = if show_bar && area.height > 1 {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(1), Constraint::Length(1)])
@@ -552,12 +570,8 @@ pub(crate) fn compute_layout(
         (area, None)
     };
 
-    if state.settings.sidebar_open && body_area.width >= 40 {
-        let sb_w = state
-            .tui_config
-            .sidebar_width
-            .clamp(18, 48)
-            .min(body_area.width / 2);
+    let (sidebar, mut panes) = if sidebar_open && body_area.width >= 40 {
+        let sb_w = sidebar_width.clamp(18, 48).min(body_area.width / 2);
         let sidebar_rect = Rect::new(body_area.x, body_area.y, sb_w, body_area.height);
         let pane_area = Rect::new(
             body_area.x + sb_w,
@@ -565,9 +579,24 @@ pub(crate) fn compute_layout(
             body_area.width - sb_w,
             body_area.height,
         );
-        (Some(sidebar_rect), pane_area, status_rect)
+        (Some(sidebar_rect), pane_area)
     } else {
-        (None, body_area, status_rect)
+        (None, body_area)
+    };
+
+    let tab_bar = if panes.height > 1 {
+        let tab_rect = Rect::new(panes.x, panes.y, panes.width, 1);
+        panes = Rect::new(panes.x, panes.y + 1, panes.width, panes.height - 1);
+        Some(tab_rect)
+    } else {
+        None
+    };
+
+    LayoutAreas {
+        tab_bar,
+        sidebar,
+        panes,
+        status_bar,
     }
 }
 
@@ -718,7 +747,10 @@ fn tab_display_label(
 
 #[cfg(test)]
 mod tests {
-    use super::{PaneBanner, PaneView, normalize_program_name, pane_banner, sync_pane_sizes};
+    use super::{
+        LayoutAreas, PaneBanner, PaneView, compute_layout_areas, normalize_program_name,
+        pane_banner, sync_pane_sizes,
+    };
     use ratatui::layout::Rect;
     use rex_rune::connection::{Command, HostCommand, HostConnection, HostModel, activity};
     use rexrs::api::session::{Availability, Layer, LayerBlock, ViewLayoutNode, Window};
@@ -863,6 +895,64 @@ mod tests {
             Some(PaneBanner::Unavailable {
                 detail: Some("plugin_crashed".into())
             })
+        );
+    }
+
+    #[test]
+    fn layout_puts_tab_bar_only_above_panes_and_keeps_sidebar_full_height() {
+        let area = Rect::new(0, 0, 100, 24);
+        assert_eq!(
+            compute_layout_areas(area, true, true, 26),
+            LayoutAreas {
+                tab_bar: Some(Rect::new(26, 0, 74, 1)),
+                sidebar: Some(Rect::new(0, 0, 26, 23)),
+                panes: Rect::new(26, 1, 74, 22),
+                status_bar: Some(Rect::new(0, 23, 100, 1)),
+            }
+        );
+
+        assert_eq!(
+            compute_layout_areas(area, true, false, 26),
+            LayoutAreas {
+                tab_bar: Some(Rect::new(0, 0, 100, 1)),
+                sidebar: None,
+                panes: Rect::new(0, 1, 100, 22),
+                status_bar: Some(Rect::new(0, 23, 100, 1)),
+            }
+        );
+    }
+
+    #[test]
+    fn layout_keeps_the_tab_bar_when_the_status_bar_is_hidden() {
+        let area = Rect::new(0, 0, 80, 24);
+        assert_eq!(
+            compute_layout_areas(area, false, false, 26),
+            LayoutAreas {
+                tab_bar: Some(Rect::new(0, 0, 80, 1)),
+                sidebar: None,
+                panes: Rect::new(0, 1, 80, 23),
+                status_bar: None,
+            }
+        );
+
+        // One row cannot hold a tab bar and a pane, so the pane keeps the row.
+        assert_eq!(
+            compute_layout_areas(Rect::new(0, 0, 80, 1), false, false, 26),
+            LayoutAreas {
+                tab_bar: None,
+                sidebar: None,
+                panes: Rect::new(0, 0, 80, 1),
+                status_bar: None,
+            }
+        );
+        assert_eq!(
+            compute_layout_areas(Rect::new(0, 0, 80, 2), true, false, 26),
+            LayoutAreas {
+                tab_bar: None,
+                sidebar: None,
+                panes: Rect::new(0, 0, 80, 1),
+                status_bar: Some(Rect::new(0, 1, 80, 1)),
+            }
         );
     }
 

@@ -291,15 +291,15 @@ fn run_loop(
             || state.copy_mode.is_some()
             || state.search.is_some()
             || state.copy_notice.is_some();
-        let (sidebar_rect, pane_area, status_rect) = compute_layout(area, show_bar, state);
+        let layout = compute_layout(area, show_bar, state);
         let snap = capture_snapshot(
             host,
-            pane_area,
+            layout.panes,
             state.settings.generated_titles,
             state.session_picker.is_some(),
         );
-        state.last_sidebar_rect = sidebar_rect;
-        state.last_sidebar_rows = if sidebar_rect.is_some() {
+        state.last_sidebar_rect = layout.sidebar;
+        state.last_sidebar_rows = if layout.sidebar.is_some() {
             build_sidebar_rows(&snap, state)
         } else {
             Vec::new()
@@ -374,17 +374,7 @@ fn run_loop(
         sync_pane_sizes(host, &snap.panes, &mut state.last_sizes);
 
         let endpoint_display = state.current_endpoint.clone();
-        terminal.draw(|f| {
-            render(
-                f,
-                &snap,
-                &endpoint_display,
-                state,
-                sidebar_rect,
-                pane_area,
-                status_rect,
-            )
-        })?;
+        terminal.draw(|f| render(f, &snap, &endpoint_display, state, layout))?;
         sync_terminal_chrome(&snap, state);
 
         if event::poll(Duration::from_millis(25))? {

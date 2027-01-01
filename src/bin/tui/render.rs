@@ -19,7 +19,7 @@ use crate::{
         render_session_picker, render_settings_modal, render_tab_menu, settings_rows,
     },
     notifications::render_toasts,
-    snapshot::{PaneBanner, Snapshot, TabIndicator},
+    snapshot::{LayoutAreas, PaneBanner, Snapshot, TabIndicator},
     state::{SidebarAction, SidebarRow, TabHit, TuiState},
     theme::rgb_color,
     ui::{centered_rect, format_status_endpoint},
@@ -174,14 +174,18 @@ pub(crate) fn render(
     snap: &Snapshot,
     endpoint: &str,
     state: &mut TuiState,
-    sidebar_rect: Option<Rect>,
-    main_area: Rect,
-    status_area: Option<Rect>,
+    layout: LayoutAreas,
 ) {
     let full_area = f.area();
-    if let Some(sb_rect) = sidebar_rect {
+    if let Some(sb_rect) = layout.sidebar {
         render_sidebar(f, state, sb_rect);
     }
+    if let Some(tab_rect) = layout.tab_bar {
+        render_tab_bar(f, snap, state, tab_rect);
+    } else {
+        state.last_tab_hits.clear();
+    }
+    let main_area = layout.panes;
 
     if snap.panes.is_empty() {
         let msg = if snap.connected {
@@ -233,10 +237,8 @@ pub(crate) fn render(
         render_display_panes(f, snap, &state.theme);
     }
 
-    if let Some(status_rect) = status_area {
+    if let Some(status_rect) = layout.status_bar {
         render_status_bar(f, snap, endpoint, state, status_rect);
-    } else {
-        state.last_tab_hits.clear();
     }
 
     if let Some(picker_state) = &mut state.session_picker {
@@ -413,6 +415,73 @@ fn cell_style(cell: &Cell, default_fg: Color, default_bg: Color) -> Style {
     Style::default().fg(fg).bg(bg).add_modifier(mods)
 }
 
+fn render_tab_bar(f: &mut ratatui::Frame<'_>, snap: &Snapshot, state: &mut TuiState, area: Rect) {
+    state.last_tab_hits.clear();
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    let show_in_tabs = state.settings.notifications.show_in_tabs;
+    let show_working = state.settings.notifications.show_working_in_tabs;
+    let mut spans: Vec<Span<'_>> = Vec::new();
+    for (i, tab) in snap.tabs.iter().enumerate() {
+        let style = if tab.active {
+            Style::default()
+                .fg(state.theme.on_accent)
+                .bg(state.theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(state.theme.muted)
+                .bg(state.theme.sidebar)
+        };
+        let eff_ind = if !show_in_tabs || (tab.indicator == TabIndicator::Working && !show_working)
+        {
+            TabIndicator::None
+        } else {
+            tab.indicator
+        };
+        let suffix = tab_indicator_suffix(eff_ind);
+        let tab_label = crate::ui::truncate_display_width(&tab.label, 24);
+        let prog_tag = format_tab_program_tag(&tab_label, tab.program.as_deref(), false);
+        let pill_text = if let Some(tag) = &prog_tag {
+            format!(" {}:{} {}{} ", i + 1, tab_label, tag, suffix)
+        } else {
+            format!(" {}:{}{} ", i + 1, tab_label, suffix)
+        };
+        let pill = Span::styled(pill_text, style);
+        let pill_x = area.x + spans.iter().map(|s| s.width()).sum::<usize>() as u16;
+        let pill_w = pill.width() as u16;
+        if let Some(sid) = &snap.session_id
+            && pill_x < area.right()
+        {
+            state.last_tab_hits.push(TabHit {
+                rect: Rect::new(pill_x, area.y, pill_w.min(area.right() - pill_x), 1),
+                session: sid.clone(),
+                window: tab.id.clone(),
+                label: tab.label.clone(),
+                default_title: tab.default_title,
+            });
+        }
+        spans.push(pill);
+        if !tab.active && eff_ind != TabIndicator::None {
+            let dot_color = match eff_ind {
+                TabIndicator::Blocked | TabIndicator::Error => state.theme.danger,
+                TabIndicator::Working | TabIndicator::Indeterminate => state.theme.warning,
+                TabIndicator::Done => state.theme.live,
+                TabIndicator::Progress(_) => state.theme.accent,
+                TabIndicator::None => state.theme.muted,
+            };
+            spans.push(Span::styled("• ", Style::default().fg(dot_color)));
+        } else {
+            spans.push(Span::raw(" "));
+        }
+    }
+
+    let bar = Paragraph::new(Line::from(spans)).style(Style::default().bg(state.theme.ground));
+    f.render_widget(bar, area);
+}
+
 fn render_status_bar(
     f: &mut ratatui::Frame<'_>,
     snap: &Snapshot,
@@ -420,7 +489,6 @@ fn render_status_bar(
     state: &mut TuiState,
     area: Rect,
 ) {
-    state.last_tab_hits.clear();
     if let Some(search) = &state.search {
         let stats = snap
             .panes
@@ -525,62 +593,6 @@ fn render_status_bar(
         format!(" [{}] {} ", state.current_host_label, snap.session_label),
         Style::default().fg(state.theme.ink),
     ));
-
-    let show_in_tabs = state.settings.notifications.show_in_tabs;
-    let show_working = state.settings.notifications.show_working_in_tabs;
-    for (i, tab) in snap.tabs.iter().enumerate() {
-        let style = if tab.active {
-            Style::default()
-                .fg(state.theme.on_accent)
-                .bg(state.theme.accent)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-                .fg(state.theme.muted)
-                .bg(state.theme.sidebar)
-        };
-        let eff_ind = if !show_in_tabs || (tab.indicator == TabIndicator::Working && !show_working)
-        {
-            TabIndicator::None
-        } else {
-            tab.indicator
-        };
-        let suffix = tab_indicator_suffix(eff_ind);
-        let tab_label = crate::ui::truncate_display_width(&tab.label, 24);
-        let prog_tag = format_tab_program_tag(&tab_label, tab.program.as_deref(), false);
-        let pill_text = if let Some(tag) = &prog_tag {
-            format!(" {}:{} {}{} ", i + 1, tab_label, tag, suffix)
-        } else {
-            format!(" {}:{}{} ", i + 1, tab_label, suffix)
-        };
-        let pill = Span::styled(pill_text, style);
-        let pill_x = area.x + spans.iter().map(|s| s.width()).sum::<usize>() as u16;
-        let pill_w = pill.width() as u16;
-        if let Some(sid) = &snap.session_id
-            && pill_x < area.right()
-        {
-            state.last_tab_hits.push(TabHit {
-                rect: Rect::new(pill_x, area.y, pill_w.min(area.right() - pill_x), 1),
-                session: sid.clone(),
-                window: tab.id.clone(),
-                label: tab.label.clone(),
-                default_title: tab.default_title,
-            });
-        }
-        spans.push(pill);
-        if !tab.active && eff_ind != TabIndicator::None {
-            let dot_color = match eff_ind {
-                TabIndicator::Blocked | TabIndicator::Error => state.theme.danger,
-                TabIndicator::Working | TabIndicator::Indeterminate => state.theme.warning,
-                TabIndicator::Done => state.theme.live,
-                TabIndicator::Progress(_) => state.theme.accent,
-                TabIndicator::None => state.theme.muted,
-            };
-            spans.push(Span::styled("• ", Style::default().fg(dot_color)));
-        } else {
-            spans.push(Span::raw(" "));
-        }
-    }
 
     let endpoint_short = format_status_endpoint(endpoint);
     let right_text = if state.prefix_active {
