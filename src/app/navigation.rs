@@ -289,6 +289,7 @@ impl Workspace {
         let id = pending.id;
         let deadline = pending.deadline;
         let remote = pending.remote;
+        self.revoke_in_flight_clipboard_replies();
         let Some(host) = self.host_index(visit.host) else {
             self.navigation.cancel();
             return;

@@ -12,6 +12,8 @@ mod activity_list_tests;
 mod alternate_scroll_tests;
 #[path = "bindings_integration_tests.rs"]
 mod bindings_integration_tests;
+#[path = "clipboard_read_tests.rs"]
+mod clipboard_read_tests;
 #[path = "close_if_program_tests.rs"]
 mod close_if_program_tests;
 #[path = "command_tests.rs"]

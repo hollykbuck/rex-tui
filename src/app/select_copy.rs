@@ -22,8 +22,10 @@ impl Workspace {
     /// pointer just finished.
     pub fn terminal_woke(&mut self, key: &(HostId, String), tx: &mut Tx) {
         self.refresh_terminal(key);
+        self.reconcile_clipboard_read(tx);
         self.deliver_copy_yank(key, tx);
         self.copy_selected(key, tx);
+        self.handle_clipboard_read(key, tx);
     }
 
     fn deliver_copy_yank(&mut self, key: &(HostId, String), tx: &mut Tx) {

@@ -352,9 +352,10 @@ impl Workspace {
         ) && self.prompts.open_prompt().is_some()
     }
 
-    /// Keep direct terminal commands inert while a prompt or a session inspector is open.
+    /// Keep direct terminal commands inert while a prompt, clipboard-read modal, or session inspector is open.
     pub(super) fn sync_panel_terminal_guard(&mut self) {
-        let open = self.is_prompt_open() || self.session_inspector_open();
+        let open =
+            self.is_prompt_open() || self.session_inspector_open() || self.is_clipboard_read_open();
         for term in self.terminals.values_mut() {
             if open && !term.panel_blocks_input {
                 term.clear_local_echo();
@@ -393,7 +394,7 @@ impl Workspace {
         self.prompts.waiting().next().is_some()
     }
 
-    fn has_focused_find_bar(&self) -> bool {
+    pub(super) fn has_focused_find_bar(&self) -> bool {
         self.terminals
             .values()
             .any(|t| t.search.as_ref().is_some_and(|edit| edit.focused))

@@ -752,6 +752,7 @@ impl Workspace {
             return;
         };
         if retarget || self.active != host || self.slots.focused != id {
+            self.revoke_in_flight_clipboard_replies();
             self.cancel_slot_input();
             self.hosts[host]
                 .connection

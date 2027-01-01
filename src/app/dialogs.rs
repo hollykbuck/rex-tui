@@ -445,6 +445,7 @@ pub fn dialog(s: &Workspace, viewport: [f32; 2]) -> Option<El> {
     let panel = s.panel.as_ref()?;
     let body = match &panel.kind {
         PanelKind::Form(f) => form(s, f),
+        PanelKind::ClipboardRead(pending) => super::clipboard_read::dialog_body(s, pending),
         PanelKind::Confirm {
             method,
             description,

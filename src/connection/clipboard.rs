@@ -1,5 +1,6 @@
-//! Terminal-initiated copies (OSC 52 and server-side selection). Clipboard reads are
-//! deliberately unsupported: a remote program must never read the desktop clipboard.
+//! Terminal-initiated copies (OSC 52 writes and server-side selection).
+//! Opt-in OSC 52 clipboard reads are scanned client-side in `terminal::osc52` and gated by
+//! `settings::terminal::ClipboardReadAccess`.
 use super::{Client, HostModel, request};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};

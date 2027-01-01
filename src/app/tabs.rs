@@ -251,6 +251,7 @@ impl Workspace {
     /// on its way is going to, never from the server's active tab, which another client may
     /// have moved (#237).
     pub fn step_tab(&mut self, direction: isize, tx: &mut Tx) {
+        self.revoke_in_flight_clipboard_replies();
         self.observe_navigation();
         self.bindings.sequence.clear();
         let host = self.hosts[self.active].id;

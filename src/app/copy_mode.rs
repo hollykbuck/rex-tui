@@ -228,6 +228,7 @@ impl Workspace {
         // Entering on a fresh pane cleanly exits any earlier session and cancels drags/modes.
         // Keep `forwarded` intact so key-up releases for keys pressed before entering copy
         // mode (such as Ctrl/Shift from Ctrl+Shift+X on kitty key-release clients) still drain.
+        self.revoke_in_flight_clipboard_replies();
         self.exit_copy_mode();
         self.cancel_layer_drag();
         self.cancel_rearrange();

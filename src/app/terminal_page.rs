@@ -14,9 +14,10 @@ use super::{
     workspace::Workspace,
 };
 use rex_rune::settings::terminal::{
-    CursorBlink, CursorStyle, LocalEcho, OptionKey, SelectionColor, TerminalConfig,
+    ClipboardReadAccess, CursorBlink, CursorStyle, LocalEcho, OptionKey, SelectionColor,
+    TerminalConfig,
 };
-use rune::{El, TextStyle, col, row, text};
+use rune::{El, TextStyle, Tx, col, row, text};
 
 /// What the previews draw in: the colours panes draw in now, and the terminal's default
 /// text, cursor and a few of its palette's colours.
@@ -601,6 +602,29 @@ pub fn terminal(s: &Workspace) -> El {
                 ),
             ],
         ),
+        section(
+            "Permissions",
+            [
+                card([select_row(
+                    "clipboard-read-access",
+                    "Clipboard read access",
+                    "When a terminal program asks to read your clipboard (OSC 52).",
+                    &ClipboardReadAccess::ALL.map(ClipboardReadAccess::name),
+                    ClipboardReadAccess::ALL
+                        .iter()
+                        .position(|mode| *mode == s.settings.terminal.clipboard_read)
+                        .unwrap_or_default(),
+                    |s, i, tx| {
+                        if let Some(&mode) = ClipboardReadAccess::ALL.get(i) {
+                            s.set_clipboard_read_access(mode, tx);
+                        }
+                    },
+                )]),
+                footnote(
+                    "Applies only to the focused terminal pane you own in an active window. Background, unfocused and unowned panes are ignored. Primary selection reads (p) also require Primary selection to be enabled.",
+                ),
+            ],
+        ),
     ])
     .gap(12.)
 }
@@ -614,6 +638,17 @@ impl Workspace {
             self.hide_recent_paths();
         }
         self.save();
+    }
+
+    pub fn set_clipboard_read_access(&mut self, mode: ClipboardReadAccess, tx: &mut Tx) {
+        if self.settings.terminal.clipboard_read != mode {
+            self.settings.terminal.clipboard_read = mode;
+            self.save();
+        }
+        if mode == ClipboardReadAccess::Deny {
+            self.revoke_in_flight_clipboard_replies();
+            self.dismiss_clipboard_read(Some(tx));
+        }
     }
 
     /// The cursor every terminal draws until its program asks for a shape of its own: saved,

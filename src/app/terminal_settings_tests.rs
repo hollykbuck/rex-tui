@@ -99,7 +99,8 @@ fn the_page_is_headed_cards_in_order_with_a_preview_in_three_of_them() {
             "Selection",
             "Default shell",
             "Titles",
-            "Path browser"
+            "Path browser",
+            "Permissions"
         ]
     );
     // Each preview is the first row of its card: under its heading, inside the page, an

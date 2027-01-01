@@ -15,6 +15,7 @@ use std::{
 pub mod copy_mode;
 pub mod graphics;
 pub mod local_echo;
+pub mod osc52;
 pub mod search;
 pub mod selection;
 
@@ -196,6 +197,8 @@ pub struct TerminalStream {
     graphics_ready: bool,
     /// When the running program began its current synchronized update.
     held_since: Option<Instant>,
+    /// Live post-snapshot OSC 52 clipboard read query scanner.
+    osc52: osc52::Osc52QueryScanner,
     /// The cursor this client draws until the program asks for a shape of its own.
     cursor_style: CursorShape,
 }
@@ -210,8 +213,14 @@ impl TerminalStream {
             exit_code: None,
             graphics_ready: false,
             held_since: None,
+            osc52: osc52::Osc52QueryScanner::default(),
             cursor_style: CursorShape::Block,
         }
+    }
+
+    /// Takes the most recent live post-snapshot OSC 52 clipboard read query, if any.
+    pub fn take_osc52_query(&mut self) -> Option<osc52::Osc52Query> {
+        self.osc52.take()
     }
 
     /// The cursor to draw while the program has not asked for a shape (see
@@ -264,6 +273,7 @@ impl TerminalStream {
                 set_default_cursor(&mut terminal, self.cursor_style)?;
             }
             read_steady_requests(&mut terminal)?;
+            self.osc52.reset();
             self.terminal = Some(terminal);
             self.snapshot_count += 1;
             tail = rest;
@@ -272,11 +282,13 @@ impl TerminalStream {
             bytes
         };
         let terminal = self.terminal.as_mut().expect("snapshot installed terminal");
+        let osc52 = &mut self.osc52;
         let parser = &mut self.parser;
         let exit_code = &mut self.exit_code;
         parser.feed_with(bytes, |chunk| {
             let value = match chunk {
                 Chunk::Output(output) => {
+                    osc52.feed(output);
                     // The VT parser retains partial sequences across writes. Limit the
                     // bytes per drain so even one large feed cannot build a large queue.
                     for bytes in output.chunks(4096) {

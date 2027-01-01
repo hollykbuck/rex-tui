@@ -233,6 +233,7 @@ impl Workspace {
                 self.slots.area = self.area;
             }
         }
+        self.revoke_in_flight_clipboard_replies();
         self.cancel_slot_input();
         let (tree, leaves) = self.materialize(ws.layout.as_ref());
         let focused = leaves[focus.min(leaves.len() - 1)].id;
@@ -257,6 +258,7 @@ impl Workspace {
         if !self.slots.in_workspace() {
             return;
         }
+        self.revoke_in_flight_clipboard_replies();
         self.store_canvas();
         let focused = self
             .slots

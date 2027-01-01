@@ -418,6 +418,46 @@ pub mod perform;
 pub mod prompt;
 pub mod relay;
 
+/// Minimum chunk payload size required to send an OSC 52 clipboard reply.
+/// Prevents tiny advertised `max_message_bytes` values from turning a 1 MiB reply
+/// into hundreds of thousands of sequential writes that stall the host worker.
+const MIN_CLIPBOARD_REPLY_CHUNK_BYTES: usize = 1024;
+/// Maximum number of `com.superlogical.terminal.write` chunks permitted per reply.
+const MAX_CLIPBOARD_REPLY_CHUNKS: usize = 256;
+
+/// Authorization and pane-identity proof attached to [`Command::ClipboardReply`].
+/// Re-verified on the host worker immediately before EVERY chunk write so a queued
+/// or multi-chunk reply aborts cleanly on revocation, blur, reconnect, snapshot
+/// restore, pane replacement, or ownership loss.
+#[derive(Clone)]
+pub struct ClipboardReplyAuth {
+    pub control_epoch: u64,
+    pub stream_epoch: u64,
+    pub restore_generation: u64,
+    /// Must match the worker's live pane `Arc<Mutex<Model>>` by pointer identity.
+    pub terminal: std::sync::Weak<Mutex<Model>>,
+    /// Must match `HostModel::window_focus` (focused + same focus generation).
+    pub focus_generation: u64,
+    /// Revoked immediately by the UI (`store(false, Release)`) on policy change to Deny,
+    /// window blur, pane close, or host/session switch.
+    pub authorized: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Reply payload for an OSC 52 clipboard read query.
+/// Do not derive `Debug`: clipboard contents may be sensitive.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ClipboardPayload(String);
+
+impl ClipboardPayload {
+    pub fn new(text: String) -> Self {
+        Self(text)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 pub enum Command {
     /// Local receipt carried beside a reset input, never serialized on the wire.
     EchoReset(Box<(Command, InputReceipt)>),
@@ -452,6 +492,12 @@ pub enum Command {
     Reset,
     /// `terminal.clear`: the screen and scrollback cleared, the current line kept.
     Clear,
+    /// Reply to a live OSC 52 clipboard read query via `com.superlogical.terminal.write`.
+    /// Scoped to `auth`, never claims ownership, never retried, and never logged.
+    ClipboardReply {
+        auth: ClipboardReplyAuth,
+        payload: ClipboardPayload,
+    },
 }
 
 impl Command {
@@ -573,6 +619,12 @@ pub struct Model {
     /// lost tracked reference, or fresh snapshot/reconnect); monotonic so the UI
     /// reconciles once.
     pub copy_ended_epoch: u64,
+    /// Latest live post-snapshot OSC 52 clipboard read query, taken once by the UI.
+    pub clipboard_read: Option<crate::terminal::osc52::Osc52Query>,
+    /// The host connection epoch this pane's control connection belongs to.
+    pub control_epoch: u64,
+    /// The server closed this terminal's stream permanently (WebSocket close code 4000).
+    pub closed_on_server: bool,
 }
 
 #[derive(Clone)]
@@ -720,8 +772,34 @@ pub enum Visible {
     Windows(Vec<VisibleWindow>),
 }
 
+/// Lock-free window focus state shared between the UI thread and host workers.
+/// Packs `(generation << 1) | u64::from(focused)` so a queued clipboard reply observes a
+/// window blur immediately.
+#[derive(Debug)]
+pub struct WindowFocus(AtomicU64);
+
+impl Default for WindowFocus {
+    fn default() -> Self {
+        Self(AtomicU64::new(1))
+    }
+}
+
+impl WindowFocus {
+    pub fn set(&self, focused: bool, generation: u64) {
+        let packed = (generation << 1) | u64::from(focused);
+        self.0.store(packed, Ordering::Release);
+    }
+
+    pub fn matches(&self, generation: u64) -> bool {
+        let packed = self.0.load(Ordering::Acquire);
+        (packed & 1) == 1 && (packed >> 1) == generation
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct HostModel {
+    /// Live window focus state, checked before every clipboard reply chunk.
+    pub window_focus: Arc<WindowFocus>,
     pub rtt: Arc<Rtt>,
     /// Setup problems from the last read-only SSH lookup.
     pub ssh_problem: Option<crate::ssh::Problem>,
@@ -1827,11 +1905,17 @@ impl Shared {
                 m.focus_history_result = None;
                 m.session_close_checks.clear();
             }
+            let epoch = m.connection_epoch;
             for terminal in m.terminals.values() {
                 let mut pane = terminal.model.lock().expect("terminal model");
                 if pane.control_connected != connected {
                     pane.stream_epoch += 1;
                     pane.input_acks.disconnect();
+                }
+                if !connected {
+                    pane.clipboard_read = None;
+                } else {
+                    pane.control_epoch = epoch;
                 }
                 pane.control_connected = connected;
             }
@@ -1858,6 +1942,9 @@ impl PaneShared {
             if !connected || !m.connected {
                 m.stream_epoch += 1;
                 m.input_acks.disconnect();
+            }
+            if !connected {
+                m.clipboard_read = None;
             }
             m.connected = connected;
         });
@@ -1963,6 +2050,15 @@ pub fn wait_for_hosts(timeout: Duration) -> bool {
 }
 
 impl HostConnection {
+    /// Update the live window focus state checked by clipboard replies.
+    pub fn set_window_focus(&self, focused: bool, generation: u64) {
+        self.model
+            .lock()
+            .expect("host model")
+            .window_focus
+            .set(focused, generation);
+    }
+
     pub fn spawn(
         endpoint: String,
         preferred: Option<String>,
@@ -2573,6 +2669,7 @@ fn reconcile(
             block: id.clone(),
             owner: block.owner.as_deref() == Some(&model.client_id),
             control_connected: model.connected,
+            control_epoch: model.connection_epoch,
             ..Default::default()
         }));
         let (wake, receiver) = flume::bounded(1);
@@ -4841,6 +4938,10 @@ fn dispatch_disconnected_terminal(
     command: Command,
     in_backoff: bool,
 ) -> bool {
+    if matches!(command.untracked(), Command::ClipboardReply { .. }) {
+        // Stale or disconnected clipboard replies are silently dropped and never retried.
+        return true;
+    }
     if in_backoff {
         if let Command::Selection(input) = command {
             if let Some(worker) = workers.get(block).filter(|w| w.session == session) {
@@ -5888,6 +5989,82 @@ async fn handle_command(
                     // The history the view may have been scrolled into is gone.
                     let _ = worker.commands.send(DataCommand::Bottom);
                 }
+                Command::ClipboardReply { auth, payload } => {
+                    let still_authorized = || {
+                        if !auth.authorized.load(Ordering::Acquire) {
+                            return false;
+                        }
+                        let m = shared.model.lock().expect("host model");
+                        if !m.window_focus.matches(auth.focus_generation) {
+                            return false;
+                        }
+                        m.connected
+                            && m.connection_epoch == auth.control_epoch
+                            && m.visible
+                            && !m.clipboard_background
+                            && m.selected.as_deref() == Some(session.as_str())
+                            && m.focused() == Some(block.as_str())
+                            && m.block_on_screen(&session, &block)
+                            && m.terminals.get(&block).is_some_and(|connection| {
+                                let Some(expected) = auth.terminal.upgrade() else {
+                                    return false;
+                                };
+                                if !Arc::ptr_eq(&expected, &connection.model) {
+                                    return false;
+                                }
+                                let pane = connection.model.lock().expect("terminal model");
+                                pane.connected
+                                    && pane.control_connected
+                                    && pane.control_epoch == auth.control_epoch
+                                    && pane.stream_epoch == auth.stream_epoch
+                                    && pane.restore_generation == auth.restore_generation
+                                    && pane.owner
+                                    && !pane.closed_on_server
+                            })
+                    };
+                    if payload.as_str().is_empty() || !still_authorized() {
+                        return Ok(CommandEffect::None);
+                    }
+                    let chunk_limit = control
+                        .welcome()
+                        .limits
+                        .max_message_bytes
+                        .saturating_sub(512);
+                    if chunk_limit < MIN_CLIPBOARD_REPLY_CHUNK_BYTES {
+                        shared.update(|m| {
+                            m.notice = Some(
+                                "Clipboard reply refused: server message limit is too small."
+                                    .into(),
+                            );
+                        });
+                        return Ok(CommandEffect::None);
+                    }
+                    let chunks = utf8_chunks(payload.as_str(), chunk_limit);
+                    if chunks.len() > MAX_CLIPBOARD_REPLY_CHUNKS {
+                        shared.update(|m| {
+                            m.notice = Some(
+                                "Clipboard reply refused: reply exceeds server chunk limit.".into(),
+                            );
+                        });
+                        return Ok(CommandEffect::None);
+                    }
+                    for chunk in chunks {
+                        if !still_authorized() {
+                            return Ok(CommandEffect::None);
+                        }
+                        request(
+                            control,
+                            "com.superlogical.terminal.write",
+                            json!({
+                                "session_id": session,
+                                "block_id": block,
+                                "args": { "data": chunk }
+                            }),
+                        )
+                        .await?;
+                    }
+                    return Ok(CommandEffect::None);
+                }
                 input => {
                     let (connected, owner) = {
                         let m = shared.model.lock().expect("host model");
@@ -6143,6 +6320,7 @@ async fn run_data(
                 shared.update(|m| {
                     m.restore_generation += 1;
                     m.copy_yank = None;
+                    m.clipboard_read = None;
                     if let Some(epoch) = ended {
                         m.copy_ended_epoch = m.copy_ended_epoch.max(epoch);
                     }
@@ -6154,6 +6332,7 @@ async fn run_data(
             let stream = stream.as_mut().context("terminal stream")?;
             let selection = selection.as_mut().context("selection controller")?;
             let mut pending_copy_search: Option<PendingCopySearch> = None;
+            let mut pending_osc52: Option<crate::terminal::osc52::Osc52Query> = None;
             let mut ack_slot: Option<Arc<AtomicU64>> = None;
             let mut output_ack = 0;
             let mut dirty = true;
@@ -6204,6 +6383,16 @@ async fn run_data(
                             if advance_sync_hold(&mut held, stream.sync_output()?) {
                                 sync_just_ended = true;
                                 break;
+                            }
+                        }
+                        if let Some(query) = stream.take_osc52_query()
+                            && visible
+                        {
+                            let live = shared.model.lock().expect("terminal model").connected;
+                            if live {
+                                shared.update(|m| m.clipboard_read = Some(query));
+                            } else {
+                                pending_osc52 = Some(query);
                             }
                         }
                         if visible
@@ -6267,8 +6456,13 @@ async fn run_data(
                             if value && !visible {
                                 dirty = true;
                                 due = true;
-                            } else if !value && let Some(terminal) = &stream.terminal {
-                                selection.stop(terminal)?;
+                            } else if !value {
+                                pending_osc52 = None;
+                                // Clear without bumping revision or waking the UI thread.
+                                shared.model.lock().expect("terminal model").clipboard_read = None;
+                                if let Some(terminal) = &stream.terminal {
+                                    selection.stop(terminal)?;
+                                }
                             }
                             visible = value;
                         }
@@ -6428,6 +6622,7 @@ async fn run_data(
                                 Err(error) => { search = Default::default(); shared.update(|m| m.notice = Some(format!("Search failed: {error:#}"))); None }
                             };
                             let yank = pending_yank.take();
+                            let osc52 = pending_osc52.take();
                             let ended = copy_mode.ended_epoch();
                             let mut transitioned = false;
                             shared.update(|m| {
@@ -6435,6 +6630,9 @@ async fn run_data(
                                 m.frame = Some(Arc::new(frame));
                                 if let Some(yank) = yank {
                                     m.copy_yank = Some(yank);
+                                }
+                                if let Some(query) = osc52 {
+                                    m.clipboard_read = Some(query);
                                 }
                                 if ended > m.copy_ended_epoch {
                                     m.copy_ended_epoch = ended;
@@ -6458,6 +6656,7 @@ async fn run_data(
                     .downcast_ref::<wire::DataClosed>()
                     .is_some_and(|closed| closed.code == Some(4000))
                 {
+                    shared.update(|m| m.closed_on_server = true);
                     shared.status("Terminal closed on the server", false);
                     return;
                 }
@@ -6518,6 +6717,33 @@ async fn open_data(
             Err(error) => return Err(error),
         }
     }
+}
+
+/// Splits `text` into non-empty UTF-8 slices each at most `max_bytes` long.
+fn utf8_chunks(mut text: &str, max_bytes: usize) -> Vec<&str> {
+    if text.is_empty() || max_bytes == 0 {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    while !text.is_empty() {
+        let split = if text.len() <= max_bytes {
+            text.len()
+        } else {
+            let mut end = max_bytes;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end == 0 {
+                text.chars().next().map_or(text.len(), char::len_utf8)
+            } else {
+                end
+            }
+        };
+        let (head, tail) = text.split_at(split);
+        chunks.push(head);
+        text = tail;
+    }
+    chunks
 }
 
 #[cfg(test)]

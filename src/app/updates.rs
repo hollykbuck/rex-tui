@@ -687,6 +687,7 @@ impl Workspace {
     }
 
     pub fn open_updates_settings(&mut self) {
+        self.revoke_in_flight_clipboard_replies();
         self.exit_copy_mode();
         self.cancel_layer_drag();
         self.cancel_rearrange();

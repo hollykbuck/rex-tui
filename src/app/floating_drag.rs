@@ -203,9 +203,8 @@ impl Workspace {
                 let id = &drag.target.block;
                 if self.focused_block().as_deref() != Some(id.as_str()) {
                     self.exit_copy_mode();
-                    if let Some(t) = self.terminals.get(&self.term_key(id)) {
-                        let _ = t.connection.commands.focus();
-                    }
+                    let key = self.term_key(id);
+                    self.focus_terminal(&key);
                 }
                 tx.blur();
             }

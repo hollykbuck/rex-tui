@@ -218,7 +218,7 @@ impl Workspace {
             if !self.hover_may_focus(tx) || self.focused_key().as_ref() == Some(key) {
                 return None;
             }
-            self.terminals.get(key)?.connection.commands.focus().ok()
+            self.focus_terminal(key).then_some(())
         })();
         match asked {
             Some(()) => self.clear_focus_history_walk(),

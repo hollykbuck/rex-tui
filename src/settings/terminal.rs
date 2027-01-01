@@ -221,6 +221,31 @@ impl LocalEcho {
     }
 }
 
+/// How this client answers OSC 52 clipboard read queries (`ESC ] 52 ; <sel> ; ?`) from
+/// terminal programs. Defaults to Ask. An unknown value falls back to Ask, never Allow.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardReadAccess {
+    Allow,
+    Deny,
+    #[default]
+    #[serde(other)]
+    Ask,
+}
+
+impl ClipboardReadAccess {
+    /// In the order the control lists them.
+    pub const ALL: [Self; 3] = [Self::Ask, Self::Allow, Self::Deny];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ask => "Ask",
+            Self::Allow => "Allow",
+            Self::Deny => "Deny",
+        }
+    }
+}
+
 /// The Terminal page's cursor, keyboard and selection settings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -256,6 +281,9 @@ pub struct TerminalConfig {
     /// the theme's background.
     #[serde(default, skip_serializing_if = "is_default")]
     pub keep_program_background: bool,
+    /// Whether terminal programs may read the clipboard via OSC 52 queries.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub clipboard_read: ClipboardReadAccess,
 }
 fn is_true(value: &bool) -> bool {
     *value
@@ -299,6 +327,7 @@ impl Default for TerminalConfig {
             selection_background: SelectionColor::default(),
             selection_rounded: false,
             keep_program_background: false,
+            clipboard_read: ClipboardReadAccess::default(),
         }
     }
 }
@@ -399,6 +428,7 @@ mod tests {
                     selection_background: color,
                     selection_rounded: false,
                     keep_program_background: true,
+                    clipboard_read: ClipboardReadAccess::Allow,
                     font: Default::default(),
                 };
                 Settings {
@@ -594,5 +624,56 @@ mod tests {
             let saved = serde_json::to_value(&terminal).unwrap();
             assert_eq!(saved["cursor_blink_ms"], ms);
         }
+    }
+
+    #[test]
+    fn clipboard_read_defaults_to_ask_omits_default_and_maps_unknown_to_ask() {
+        let old: Settings = serde_json::from_str(r#"{"terminal": {}}"#).unwrap();
+        assert_eq!(old.terminal.clipboard_read, ClipboardReadAccess::Ask);
+        let saved = serde_json::to_value(&old).unwrap();
+        assert!(
+            saved["terminal"].get("clipboard_read").is_none(),
+            "default Ask is omitted from serialized JSON"
+        );
+
+        for raw in [
+            r#"{"terminal": {"clipboard_read": "always"}}"#,
+            r#"{"terminal": {"clipboard_read": "auto"}}"#,
+            r#"{"terminal": {"clipboard_read": "future_mode"}}"#,
+        ] {
+            let unknown: Settings = serde_json::from_str(raw).unwrap();
+            assert_eq!(
+                unknown.terminal.clipboard_read,
+                ClipboardReadAccess::Ask,
+                "unknown values must fall back to Ask, never Allow: {raw}"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        for (choice, wire) in [
+            (ClipboardReadAccess::Allow, "allow"),
+            (ClipboardReadAccess::Deny, "deny"),
+        ] {
+            let mut settings = Settings::default();
+            settings.terminal.clipboard_read = choice;
+            let saved = serde_json::to_value(&settings).unwrap();
+            assert_eq!(saved["terminal"]["clipboard_read"], wire);
+            settings.save(&path).unwrap();
+            assert_eq!(
+                Settings::load(&path).unwrap().terminal.clipboard_read,
+                choice
+            );
+        }
+
+        // Explicit "ask" in JSON round-trips to Ask and omits on save.
+        let explicit_ask: Settings =
+            serde_json::from_str(r#"{"terminal": {"clipboard_read": "ask"}}"#).unwrap();
+        assert_eq!(
+            explicit_ask.terminal.clipboard_read,
+            ClipboardReadAccess::Ask
+        );
+        let saved = serde_json::to_value(&explicit_ask).unwrap();
+        assert!(saved["terminal"].get("clipboard_read").is_none());
     }
 }

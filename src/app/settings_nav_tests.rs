@@ -501,6 +501,7 @@ fn search_reads_the_rows_the_pages_are_built_from() {
         hits(&rt),
         [
             ("Keep program backgrounds".to_owned(), "Terminal".to_owned()),
+            ("Clipboard read access".to_owned(), "Terminal".to_owned()),
             (
                 "Messages from programs".to_owned(),
                 "Notifications".to_owned()

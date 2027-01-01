@@ -541,6 +541,8 @@ pub enum PanelKind {
     Discover,
     /// Confirm forgetting a saved host; its server and programs are untouched.
     RemoveHost(usize),
+    /// Ask before answering a live OSC 52 clipboard read query from the focused owned pane.
+    ClipboardRead(super::clipboard_read::PendingClipboardRead),
     Confirm {
         method: String,
         payload: Value,
@@ -719,6 +721,7 @@ impl Panel {
             | PanelKind::SshAgents
             | PanelKind::Choice(_)
             | PanelKind::Discover
+            | PanelKind::ClipboardRead(_)
             | PanelKind::RemoveHost(_)
             | PanelKind::Confirm { .. }
             | PanelKind::StartSsh { .. }

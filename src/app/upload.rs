@@ -65,10 +65,9 @@ impl Workspace {
             return;
         }
         self.clear_focus_history_walk();
-        if self.focused_block().as_deref() != Some(block)
-            && let Some(t) = self.terminals.get(&self.term_key(block))
-        {
-            let _ = t.connection.commands.focus();
+        if self.focused_block().as_deref() != Some(block) {
+            let key = self.term_key(block);
+            self.focus_terminal(&key);
         }
         self.upload(block, paths.iter().cloned().map(File::path).collect());
     }

@@ -6,6 +6,7 @@ mod activity_chip;
 mod activity_list;
 mod appearance;
 mod bindings;
+mod clipboard_read;
 mod commands;
 mod compatibility;
 mod copy_mode;
@@ -395,6 +396,7 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
     let updates_changed = s.poll_updates(now, tx);
     let settings_changed = s.poll_settings(now, tx);
     let prompts_changed = s.poll_prompts(now, tx);
+    let clipboard_read_changed = s.poll_clipboard_read(now, tx);
     let focus_history_changed = s.poll_focus_history(now, tx);
     let link_changed = s.poll_session_link(now, tx);
     let toolbar_changed = toolbar_reveal::poll(s, clock) | s.poll_cursor_blink(clock, tx);
@@ -403,6 +405,7 @@ fn poll(s: &mut Workspace, clock: f64, tx: &mut Tx) -> bool {
         || updates_changed
         || settings_changed
         || prompts_changed
+        || clipboard_read_changed
         || focus_history_changed
         || link_changed
         || toolbar_changed
