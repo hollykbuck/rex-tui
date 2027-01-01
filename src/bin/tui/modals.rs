@@ -1195,10 +1195,46 @@ pub(crate) fn render_close_confirm(
     f.render_widget(dialog, popup);
 }
 
-pub(crate) fn forward_panel_rows(snap: &Snapshot, all_sessions: bool) -> Vec<TunnelView> {
+fn tunnel_matches_filter(view: &TunnelView, filter: &str) -> bool {
+    let tokens: Vec<String> = filter.split_whitespace().map(str::to_lowercase).collect();
+    if tokens.is_empty() {
+        return true;
+    }
+    let mut haystack = String::new();
+    let fields = [
+        Some(view.role.label()),
+        Some(view.state.label()),
+        Some(view.label.as_str()),
+        Some(view.session.as_str()),
+        Some(view.block_id.as_str()),
+        view.owner.as_deref(),
+        view.last_owner.as_deref(),
+        view.target.as_deref(),
+        view.address.as_deref(),
+        view.client_address.as_deref(),
+        view.client_target.as_deref(),
+        view.requested_path.as_deref(),
+        view.error.as_deref(),
+    ];
+    for field in fields.into_iter().flatten() {
+        haystack.push_str(&field.to_lowercase());
+        haystack.push(' ');
+    }
+    haystack.push_str(&view.listen_display().to_lowercase());
+    haystack.push(' ');
+    haystack.push_str(&view.connect_display().to_lowercase());
+    tokens.iter().all(|token| haystack.contains(token))
+}
+
+pub(crate) fn forward_panel_rows(
+    snap: &Snapshot,
+    all_sessions: bool,
+    filter: &str,
+) -> Vec<TunnelView> {
     snap.tunnels
         .iter()
         .filter(|v| all_sessions || snap.session_id.as_deref().is_some_and(|s| v.session == s))
+        .filter(|v| tunnel_matches_filter(v, filter))
         .cloned()
         .collect()
 }
@@ -1208,7 +1244,7 @@ pub(crate) fn sync_forward_panel(snap: &Snapshot, state: &mut TuiState) {
     let Some(panel) = state.forward_panel.as_mut() else {
         return;
     };
-    let rows = forward_panel_rows(snap, panel.all_sessions);
+    let rows = forward_panel_rows(snap, panel.all_sessions, &panel.filter);
     let previous = panel
         .list
         .selected()
@@ -1303,7 +1339,7 @@ pub(crate) fn render_forward_panel(
         render_forward_form(f, form, theme, area);
         return;
     }
-    let rows = forward_panel_rows(snap, panel.all_sessions);
+    let rows = forward_panel_rows(snap, panel.all_sessions, &panel.filter);
     if rows.is_empty() {
         panel.list.select(None);
     } else if panel
@@ -1324,7 +1360,7 @@ pub(crate) fn render_forward_panel(
         format!("session {session_label}")
     };
     let title = format!(
-        " Forwards: {} (Enter: copy listen, n: new, s: ssh-agent, f/c: close, t: take over, a: all, r: refresh, Esc: close) ",
+        " Forwards: {} (/ filter, Enter: copy listen, n: new, s: ssh-agent, f/c: close, t: take over, a: all, r: refresh, Esc: close) ",
         truncate_chars(&scope, width.saturating_sub(20) as usize)
     );
     let outer = modal_block(
@@ -1340,7 +1376,7 @@ pub(crate) fn render_forward_panel(
     }
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(2)])
+        .constraints([Constraint::Min(1), Constraint::Length(3)])
         .split(inner);
     let body = chunks[0];
     let footer = chunks[1];
@@ -1373,6 +1409,19 @@ pub(crate) fn render_forward_panel(
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 "  Loading forwards…",
+                Style::default().fg(readable_on(theme.muted, theme.popover, 4.5)),
+            )))
+            .style(Style::default().bg(theme.popover)),
+            body,
+        );
+    } else if rows.is_empty() && !panel.filter.trim().is_empty() {
+        let text = format!(
+            "  No forwards match \"{}\". Press / to edit the filter or Esc to clear it.",
+            panel.filter.trim()
+        );
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_chars(&text, body.width as usize),
                 Style::default().fg(readable_on(theme.muted, theme.popover, 4.5)),
             )))
             .style(Style::default().bg(theme.popover)),
@@ -1471,6 +1520,27 @@ pub(crate) fn render_forward_panel(
     }
 
     let mut footer_lines = Vec::new();
+    if panel.editing_filter {
+        footer_lines.push(Line::from(Span::styled(
+            truncate_chars(
+                &format!("  /{}\u{258f}  (Enter: apply  Esc: clear)", panel.filter),
+                footer.width as usize,
+            ),
+            Style::default()
+                .fg(readable_on(theme.accent, theme.popover, 4.5))
+                .add_modifier(Modifier::BOLD),
+        )));
+    } else if !panel.filter.trim().is_empty() {
+        footer_lines.push(Line::from(Span::styled(
+            truncate_chars(
+                &format!("  Filter: {}  (/ edit  Esc clear)", panel.filter.trim()),
+                footer.width as usize,
+            ),
+            Style::default().fg(readable_on(theme.muted, theme.popover, 4.5)),
+        )));
+    } else {
+        footer_lines.push(Line::from(""));
+    }
     if let Some(error) = &snap.tunnels_error {
         footer_lines.push(Line::from(Span::styled(
             truncate_chars(&format!("  Error: {error}"), footer.width as usize),
@@ -1492,7 +1562,7 @@ pub(crate) fn render_forward_panel(
         "a: all sessions"
     };
     footer_lines.push(Line::from(Span::styled(
-        format!("  n: new  s: ssh-agent  f/c: close  t: take over  Enter: copy  {scope_hint}  r: refresh  Esc: close"),
+        format!("  /: filter  n: new  s: agent  f/c: close  t: take over  Enter: copy  {scope_hint}  r: refresh  Esc: close"),
         Style::default().fg(readable_on(theme.muted, theme.popover, 4.5)),
     )));
     f.render_widget(

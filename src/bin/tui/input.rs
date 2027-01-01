@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use crate::{
     modals::{
         ServerAction, TreePickerTarget, execute_tab_menu_action, forward_panel_rows, open_tab_menu,
-        server_panel_items, settings_rows, tree_picker_rows,
+        server_panel_items, settings_rows, sync_forward_panel, tree_picker_rows,
     },
     render::{activate_sidebar_row, set_sidebar_collapsed, tab_drop_target},
     snapshot::{Snapshot, pane_content_rect},
@@ -755,11 +755,56 @@ fn handle_forward_panel_key(
         return;
     }
 
-    let rows = forward_panel_rows(snap, panel.all_sessions);
+    if panel.editing_filter {
+        match key.code {
+            KeyCode::Esc => {
+                panel.filter.clear();
+                panel.editing_filter = false;
+                panel.list.select(Some(0));
+                panel.last_keys.clear();
+            }
+            KeyCode::Enter => {
+                panel.editing_filter = false;
+            }
+            KeyCode::Backspace => {
+                panel.filter.pop();
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && panel.filter.chars().count() < 128 =>
+            {
+                panel.filter.push(c);
+            }
+            _ => {}
+        }
+        state.forward_panel = Some(panel);
+        sync_forward_panel(snap, state);
+        return;
+    }
+
+    let rows = forward_panel_rows(snap, panel.all_sessions, &panel.filter);
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') => {
-            close_forward_panel(host, snap, state);
-            return;
+            if key.code == KeyCode::Esc && !panel.filter.trim().is_empty() {
+                panel.filter.clear();
+                panel.editing_filter = false;
+                panel.list.select(Some(0));
+                panel.last_keys.clear();
+            } else {
+                close_forward_panel(host, snap, state);
+                return;
+            }
+        }
+        KeyCode::Char('/') => {
+            panel.editing_filter = true;
+        }
+        KeyCode::Backspace => {
+            if !panel.filter.is_empty() {
+                panel.filter.pop();
+                panel.last_keys.clear();
+            }
         }
         KeyCode::Up | KeyCode::Char('k') => {
             move_list_selection(&mut panel.list, rows.len(), -1);
@@ -833,6 +878,7 @@ fn handle_forward_panel_key(
         _ => {}
     }
     state.forward_panel = Some(panel);
+    sync_forward_panel(snap, state);
 }
 
 fn handle_server_panel_key(

@@ -558,6 +558,9 @@ pub(crate) struct ForwardPanelState {
     pub(crate) form: Option<ForwardFormState>,
     pub(crate) last_keys: Vec<(String, String)>,
     pub(crate) watch: Option<(u64, String, bool)>,
+    /// Case-insensitive tokens that every shown forward must contain.
+    pub(crate) filter: String,
+    pub(crate) editing_filter: bool,
 }
 
 impl ForwardPanelState {
@@ -570,6 +573,8 @@ impl ForwardPanelState {
             form: None,
             last_keys: Vec::new(),
             watch: None,
+            filter: String::new(),
+            editing_filter: false,
         }
     }
 }

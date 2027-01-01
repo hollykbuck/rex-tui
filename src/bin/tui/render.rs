@@ -2019,6 +2019,163 @@ mod tests {
     }
 
     #[test]
+    fn forward_panel_filter_matches_fields_and_scopes_actions() {
+        use rex_rune::connection::tunnels::{TunnelRole, TunnelState};
+        let (host, receiver) = forward_host();
+        {
+            let mut model = host.model.lock().unwrap();
+            let mut local = tunnel_view("s1", "block:1", TunnelRole::Local);
+            local.label = "web".into();
+            local.local_address = Some("127.0.0.1:4000".into());
+            local.target = Some("127.0.0.1:9000".into());
+            let mut orphan = tunnel_view("s1", "block:2", TunnelRole::Remote);
+            orphan.label = "db orphan".into();
+            orphan.state = TunnelState::Orphaned;
+            orphan.owner = None;
+            orphan.last_owner = Some("client:old".into());
+            orphan.managed = false;
+            orphan.address = Some("127.0.0.1:4567".into());
+            orphan.client_target = Some("127.0.0.1:3000".into());
+            let mut agent = tunnel_view("s1", "block:3", TunnelRole::SshAgent);
+            agent.label = "agent".into();
+            agent.ssh_agent = true;
+            agent.address = Some("/run/user/1000/rex/agent.sock".into());
+            agent.client_target = Some("/tmp/agent.sock".into());
+            model.tunnels = vec![local, orphan, agent];
+            model.tunnels_loaded = true;
+        }
+        let settings_path = TempSettings::new();
+        let mut state = forward_state(&settings_path);
+        state.forward_panel = Some(crate::state::ForwardPanelState::new(false));
+        let snap = capture_snapshot(&host, Rect::new(0, 0, 80, 24), false, false);
+        assert_eq!(crate::modals::forward_panel_rows(&snap, false, "").len(), 3);
+        assert_eq!(
+            crate::modals::forward_panel_rows(&snap, false, "WEB 4000").len(),
+            1,
+            "filter tokens are case-insensitive and all required"
+        );
+
+        let key = |state: &mut TuiState, code: KeyCode| {
+            crate::input::handle_key(&host, &snap, state, KeyEvent::new(code, KeyModifiers::NONE));
+        };
+        key(&mut state, KeyCode::Char('/'));
+        assert!(state.forward_panel.as_ref().unwrap().editing_filter);
+        for ch in "orphan".chars() {
+            key(&mut state, KeyCode::Char(ch));
+        }
+        {
+            let panel = state.forward_panel.as_ref().unwrap();
+            assert_eq!(panel.filter, "orphan");
+            assert!(panel.editing_filter);
+            assert_eq!(
+                panel.last_keys,
+                vec![("s1".to_owned(), "block:2".to_owned())]
+            );
+        }
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let theme = state.theme;
+        {
+            let panel = state.forward_panel.as_mut().unwrap();
+            terminal
+                .draw(|f| {
+                    let area = f.area();
+                    crate::modals::render_forward_panel(
+                        f,
+                        &snap,
+                        panel,
+                        &snap.session_label,
+                        &theme,
+                        area,
+                    );
+                })
+                .unwrap();
+        }
+        let text = screen_text(&terminal);
+        assert!(text.contains("/orphan"), "filter line: {text:?}");
+        assert!(text.contains("orphaned"), "{text:?}");
+        assert!(text.contains("127.0.0.1:4567"), "{text:?}");
+        assert!(!text.contains("127.0.0.1:4000"), "{text:?}");
+        assert!(!text.contains("agent.sock"), "{text:?}");
+
+        // Enter applies the filter; list actions apply to the filtered row, not the
+        // forward that held that index before filtering.
+        key(&mut state, KeyCode::Enter);
+        assert!(!state.forward_panel.as_ref().unwrap().editing_filter);
+        key(&mut state, KeyCode::Char('c'));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(HostCommand::CloseTunnel { session, block, .. })
+                if session == "s1" && block == "block:2"
+        ));
+        assert!(receiver.try_recv().is_err(), "no PTY input leaked");
+
+        // Esc clears a filter without closing the panel.
+        key(&mut state, KeyCode::Esc);
+        {
+            let panel = state.forward_panel.as_ref().unwrap();
+            assert_eq!(panel.filter, "");
+            assert!(!panel.editing_filter);
+        }
+        assert!(receiver.try_recv().is_err(), "panel stayed open");
+
+        // While editing, '/' is part of the filter, so socket paths can be searched.
+        key(&mut state, KeyCode::Char('/'));
+        for ch in "/run".chars() {
+            key(&mut state, KeyCode::Char(ch));
+        }
+        {
+            let panel = state.forward_panel.as_ref().unwrap();
+            assert_eq!(panel.filter, "/run");
+            assert_eq!(
+                panel.last_keys,
+                vec![("s1".to_owned(), "block:3".to_owned())]
+            );
+        }
+        key(&mut state, KeyCode::Enter);
+        key(&mut state, KeyCode::Esc);
+        assert_eq!(state.forward_panel.as_ref().unwrap().filter, "");
+
+        // A filter with no matches shows an empty state and disables row actions.
+        key(&mut state, KeyCode::Char('/'));
+        for ch in "zzz".chars() {
+            key(&mut state, KeyCode::Char(ch));
+        }
+        {
+            let panel = state.forward_panel.as_ref().unwrap();
+            assert!(panel.last_keys.is_empty());
+            assert_eq!(panel.list.selected(), None);
+        }
+        let panel = state.forward_panel.as_mut().unwrap();
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                crate::modals::render_forward_panel(
+                    f,
+                    &snap,
+                    panel,
+                    &snap.session_label,
+                    &theme,
+                    area,
+                );
+            })
+            .unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("No forwards match"), "{text:?}");
+        key(&mut state, KeyCode::Char('c'));
+        assert!(receiver.try_recv().is_err());
+
+        // Esc while editing clears; a second Esc closes the panel and unwatches.
+        key(&mut state, KeyCode::Esc);
+        assert_eq!(state.forward_panel.as_ref().unwrap().filter, "");
+        key(&mut state, KeyCode::Esc);
+        assert!(state.forward_panel.is_none());
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(HostCommand::WatchTunnels { session: None, .. })
+        ));
+    }
+
+    #[test]
     fn forward_panel_handles_unsupported_offline_and_narrow_long_addresses() {
         use rex_rune::connection::tunnels::TunnelRole;
         let (host, _receiver) = forward_host();
