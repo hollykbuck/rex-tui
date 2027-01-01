@@ -372,10 +372,10 @@ impl std::fmt::Display for Refusal {
             }
             Self::RexPresent => f.write_str("Rex is already installed on this host."),
             Self::OtherOs => f.write_str(
-                "In-app installation is for Linux hosts only. See docs/hosts.md for manual setup.",
+                "In-app installation is for Linux hosts only. See docs/tui.md#ssh-hosts for manual setup.",
             ),
             Self::Root => f.write_str(
-                "In-app installation is for a non-root login. See docs/hosts.md for manual setup.",
+                "In-app installation is for a non-root login. See docs/tui.md#ssh-hosts for manual setup.",
             ),
         }
     }

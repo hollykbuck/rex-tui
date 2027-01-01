@@ -1,6 +1,6 @@
 //! Exercises the real host controller, using only sessions created by this probe.
 use anyhow::{Context, Result, ensure};
-use rex_rune::{
+use rex_tui::{
     connection::{Command, Connection, HostCommand, HostConnection, HostModel},
     transport,
 };
@@ -80,7 +80,7 @@ async fn run() -> Result<()> {
         .nth(1)
         .unwrap_or_else(transport::local_endpoint);
     // An ssh:// endpoint is reached through a forward of the server's socket.
-    let _tunnel = rex_rune::ssh::Tunnel::for_endpoint(&endpoint).await?;
+    let _tunnel = rex_tui::ssh::Tunnel::for_endpoint(&endpoint).await?;
     let endpoint = _tunnel
         .as_ref()
         .map_or(endpoint, |t| t.endpoint().to_owned());
@@ -202,7 +202,7 @@ async fn run() -> Result<()> {
         wait(&ambiguous, "ambiguous selection", |m| m.connected).await?;
         ensure!(model(&ambiguous).selected.is_none() && model(&ambiguous).terminals.is_empty(), "ambiguous label selected an arbitrary session");
         drop(ambiguous);
-        let created_host = HostConnection::spawn(endpoint.clone(), None, Some(rex_rune::connection::NewSession { label: Some(format!("probe-created-{}", std::process::id())), ..Default::default() }), None, true, None);
+        let created_host = HostConnection::spawn(endpoint.clone(), None, Some(rex_tui::connection::NewSession { label: Some(format!("probe-created-{}", std::process::id())), ..Default::default() }), None, true, None);
         ready(&created_host).await?;
         created.push(model(&created_host).selected.context("created selection")?);
         ensure!(model(&created_host).protocol.data_connect_requests == 1, "new terminal did not fall back to data.connect");

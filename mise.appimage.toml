@@ -1,5 +1,0 @@
-# Loaded beside mise.toml only where MISE_ENV=appimage: release.yml's appimage job, which
-# builds in Ubuntu 22.04. Its Python 3.10 has no tomllib, which the release scripts read
-# Cargo.toml with, so they run on this Python there.
-[tools]
-python = "3.12"

@@ -1,9 +1,9 @@
 //! Drive a command launch (#311) through the production host worker against the disposable
-//! server from scripts/command-launch-private.py: `<unix endpoint> <rex-rune arguments…>`.
-//! The arguments are parsed as Rex Rune parses its own; the probe prints the session the
+//! private server: `<unix endpoint> <rex-tui arguments…>`.
+//! The arguments are parsed as Rex TUI parses its own; the probe prints the session the
 //! launch created and selected, and how many sessions there are before and after a reconnect.
 use anyhow::{Context, Result, ensure};
-use rex_rune::connection::{HostCommand, HostConnection, HostModel, Options};
+use rex_tui::connection::{HostCommand, HostConnection, HostModel, Options};
 use serde_json::json;
 use std::{
     path::Path,
@@ -51,9 +51,8 @@ fn main() -> Result<()> {
                 .is_some_and(|n| n.starts_with("rex-command-launch-")),
         "only the fixture's private socket is accepted"
     );
-    let options =
-        Options::try_from_arguments(std::iter::once("rex-rune".to_owned()).chain(args), false)
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let options = Options::try_from_arguments(std::iter::once("rex-tui".to_owned()).chain(args))
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
     let new = options
         .new_session(None)
         .context("the arguments create no session")?;

@@ -108,7 +108,7 @@ pub(crate) fn truncate_display_width(text: &str, max_width: usize) -> String {
     out
 }
 
-pub(crate) fn qr_half_block_lines(symbol: &rex_rune::qr::Symbol) -> Vec<String> {
+pub(crate) fn qr_half_block_lines(symbol: &rex_tui::qr::Symbol) -> Vec<String> {
     let n = symbol.size();
     let mut lines = Vec::new();
     let mut y = 0usize;

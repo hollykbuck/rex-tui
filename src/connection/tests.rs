@@ -82,7 +82,7 @@ use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 #[test]
 fn startup_size_prefers_cli_then_saved_size_then_default_and_keeps_the_minimum() {
     use clap::Parser;
-    let options = Options::parse_from(["rex-rune"]);
+    let options = Options::parse_from(["rex-tui"]);
     let legacy: crate::settings::Settings = serde_json::from_str("{}").unwrap();
     assert_eq!(options.window_size, None);
     assert_eq!(options.startup_size(&legacy), (1440., 900.));
@@ -104,7 +104,7 @@ fn startup_size_prefers_cli_then_saved_size_then_default_and_keeps_the_minimum()
         ("infx900", (1100., 750.)),
         ("NaNx900", (1100., 750.)),
     ] {
-        let options = Options::parse_from(["rex-rune", "--window-size", arg]);
+        let options = Options::parse_from(["rex-tui", "--window-size", arg]);
         assert_eq!(options.startup_size(&settings), expected, "{arg}");
     }
     settings.window_size = Some([320., 200.]);
@@ -114,7 +114,7 @@ fn startup_size_prefers_cli_then_saved_size_then_default_and_keeps_the_minimum()
 #[test]
 fn background_opacity_flag_clamps_to_its_range_and_refuses_non_numbers() {
     use clap::Parser;
-    assert_eq!(Options::parse_from(["rex-rune"]).background_opacity, None);
+    assert_eq!(Options::parse_from(["rex-tui"]).background_opacity, None);
     for (arg, expected) in [
         ("0", 0.0),
         ("0.5", 0.5),
@@ -124,20 +124,20 @@ fn background_opacity_flag_clamps_to_its_range_and_refuses_non_numbers() {
         ("-0.2", 0.0),
     ] {
         let options =
-            Options::try_parse_from(["rex-rune", &format!("--background-opacity={arg}")]).unwrap();
+            Options::try_parse_from(["rex-tui", &format!("--background-opacity={arg}")]).unwrap();
         let opacity = options.background_opacity.unwrap();
         assert!((opacity - expected).abs() < 1e-6, "{arg}");
     }
     for args in [
-        &["rex-rune", "--background-opacity", "-0.2"][..],
-        &["rex-rune", "--background-opacity=-0.2"][..],
+        &["rex-tui", "--background-opacity", "-0.2"][..],
+        &["rex-tui", "--background-opacity=-0.2"][..],
     ] {
         let options = Options::try_parse_from(args).unwrap();
         assert_eq!(options.background_opacity, Some(0.0), "{args:?}");
     }
     for invalid in ["NaN", "inf", "-inf", "opaque", ""] {
         assert!(
-            Options::try_parse_from(["rex-rune", "--background-opacity", invalid]).is_err(),
+            Options::try_parse_from(["rex-tui", "--background-opacity", invalid]).is_err(),
             "must reject {invalid:?}"
         );
     }
@@ -1532,14 +1532,14 @@ fn font_preferences_use_saved_values_unless_explicitly_overridden() {
         ..Default::default()
     };
     let before = serde_json::to_value(&settings).unwrap();
-    let defaults = Options::parse_from(["rex-rune"]);
+    let defaults = Options::parse_from(["rex-tui"]);
     assert_eq!(
         defaults.fonts(&settings),
         ("IBM Plex Mono", settings.font_fallbacks.as_slice())
     );
     assert_eq!(defaults.font_size, None);
     let explicit = Options::parse_from([
-        "rex-rune",
+        "rex-tui",
         "--font",
         "TX02 Nerd Font Mono",
         "--font-size",
@@ -1562,18 +1562,18 @@ fn font_preferences_use_saved_values_unless_explicitly_overridden() {
         before,
         "CLI family choices do not overwrite preferences"
     );
-    let primary_only = Options::parse_from(["rex-rune", "--font", "Inter"]);
+    let primary_only = Options::parse_from(["rex-tui", "--font", "Inter"]);
     assert_eq!(
         primary_only.fonts(&settings),
         ("Inter", settings.font_fallbacks.as_slice())
     );
-    let fallback_only = Options::parse_from(["rex-rune", "--font-fallback", "Noto Sans CJK JP"]);
+    let fallback_only = Options::parse_from(["rex-tui", "--font-fallback", "Noto Sans CJK JP"]);
     assert_eq!(fallback_only.fonts(&settings).0, "IBM Plex Mono");
     for args in [
-        ["rex-rune", "--font", " "],
-        ["rex-rune", "--font-fallback", "a,b"],
-        ["rex-rune", "--font-size", "NaN"],
-        ["rex-rune", "--font-size", "inf"],
+        ["rex-tui", "--font", " "],
+        ["rex-tui", "--font-fallback", "a,b"],
+        ["rex-tui", "--font-size", "NaN"],
+        ["rex-tui", "--font-size", "inf"],
     ] {
         assert!(Options::try_parse_from(args).is_err());
     }
@@ -2385,22 +2385,6 @@ async fn a_worker_gets_its_search_whatever_the_control_connection_is_doing() {
         Ok(DataCommand::PromptStep(false))
     ));
     assert!(received.try_recv().is_err());
-}
-
-#[test]
-fn the_old_name_answers_version_as_the_old_updater_checks_it() {
-    let version = env!("CARGO_PKG_VERSION");
-    assert_eq!(
-        Options::version_line(false),
-        format!("rex-rune {version}\n")
-    );
-    // The 0.7.x updater runs `bin/rex-linux --version` and installs only on this exact line.
-    assert_eq!(
-        Options::version_line(true),
-        format!("rex-linux {version}\n")
-    );
-    let options = Options::from_arguments(["rex-linux", "--session", "work"].map(Into::into), true);
-    assert_eq!(options.session.as_deref(), Some("work"));
 }
 
 #[tokio::test]

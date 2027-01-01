@@ -361,8 +361,8 @@ impl PromptState {
         if !enabled {
             let action = clean(payload["action"].as_str().map(str::to_owned), 60);
             let message = action.map_or_else(
-                || "Rex Rune is not showing rex.ui prompts.".into(),
-                |action| format!("Rex Rune is not showing rex.ui prompts (action \"{action}\")."),
+                || "Rex TUI is not showing rex.ui prompts.".into(),
+                |action| format!("Rex TUI is not showing rex.ui prompts (action \"{action}\")."),
             );
             refuse(control, call_id, message).await?;
         } else if self.live.is_some() {
@@ -379,7 +379,7 @@ impl PromptState {
             refuse(
                 control,
                 call_id,
-                "Rex Rune cannot display this prompt.".into(),
+                "Rex TUI cannot display this prompt.".into(),
             )
             .await?;
         }
@@ -391,7 +391,7 @@ impl PromptState {
             refuse(
                 control,
                 &prompt.call_id,
-                "Rex Rune is not showing rex.ui prompts.".into(),
+                "Rex TUI is not showing rex.ui prompts.".into(),
             )
             .await?;
         }

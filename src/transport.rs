@@ -473,7 +473,7 @@ pub async fn control_via(
     connect(
         socket,
         reconnect,
-        "Rex Rune",
+        "Rex TUI",
         label,
         rexrs::ClientKind::App,
         max_rev,

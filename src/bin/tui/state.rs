@@ -3,7 +3,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::{layout::Rect, widgets::ListState};
-use rex_rune::{
+use rex_tui::{
     connection::tunnels::{TunnelEndpoint, TunnelMode, TunnelRequest},
     hosts::canonical_endpoint,
     notify_coord::Coordinator,

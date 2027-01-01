@@ -1,13 +1,12 @@
 project:
-  name: rex-rune
-  type: desktop
-  description: Unofficial native Linux client for Rex terminal servers, written in Rust on Rune.
-  repo: https://github.com/shuv1337/rex-rune
+  name: rex-tui
+  type: cli
+  description: Pure terminal user interface client for Rex terminal servers, written in Rust.
+  repo: https://github.com/hollykbuck/rex-tui
   license: MIT
 
 execution_policy:
   trust: trusted-local
-  # Builds run offline: crates come from CARGO_HOME, Ghostty and Zig packages from local caches.
   network: none
   env_allowlist:
     - PATH
@@ -29,21 +28,21 @@ verify:
       requires_env: []
       optional: false
     - id: build-release
-      run: ["cargo", "build", "--locked", "--offline", "--release", "--bin", "rex-rune"]
+      run: ["cargo", "build", "--locked", "--offline", "--release", "--bin", "rex-tui"]
       cwd: .
       timeout_s: 2400
       expect_exit: 0
       requires_env: [CARGO_HOME, RUSTUP_HOME, GHOSTTY_SOURCE_DIR]
       optional: false
     - id: app-help
-      run: ["./target/release/rex-rune", "--help"]
+      run: ["./target/release/rex-tui", "--help"]
       cwd: .
       timeout_s: 30
       expect_exit: 0
       requires_env: []
       optional: false
     - id: test
-      run: ["cargo", "test", "--locked", "--offline", "--all-features"]
+      run: ["cargo", "test", "--locked", "--offline", "--all-targets", "--all-features"]
       cwd: .
       timeout_s: 2400
       expect_exit: 0
@@ -63,13 +62,6 @@ verify:
       expect_exit: 0
       requires_env: [CARGO_HOME, RUSTUP_HOME, GHOSTTY_SOURCE_DIR]
       optional: false
-    - id: probe-help
-      run: ["./target/debug/rex-probe", "--help"]
-      cwd: .
-      timeout_s: 30
-      expect_exit: 0
-      requires_env: []
-      optional: true
     - id: rexrs-tests
       run: ["cargo", "test", "--offline", "--manifest-path", "vendor/rexrs/Cargo.toml", "--all-features"]
       cwd: .
@@ -78,27 +70,9 @@ verify:
       requires_env: [CARGO_HOME, RUSTUP_HOME]
       optional: true
     - id: scripts-compile
-      run: ["python3", "-m", "py_compile", "scripts/readme-screenshot.py", "scripts/readme-gallery.py", "scripts/docs-captures.py", "scripts/x11-smoke.py", "scripts/wayland-seat-smoke.py", "scripts/connection-only-smoke.py", "scripts/rune-acceptance-x11.py", "scripts/chrome-spike-x11.py", "scripts/mouse-check.py", "scripts/demo-record.py"]
+      run: ["python3", "-m", "py_compile", "scripts/prefetch-ghostty.py", "scripts/test-prefetch-ghostty.py"]
       cwd: .
       timeout_s: 60
       expect_exit: 0
       requires_env: []
       optional: false
-
-# Native X11 captures: scripts/readme-gallery.py; provenance in docs/readme-captures.md.
-# WTFM's web-only capture planner does not model Rune desktop windows.
-capture:
-  terminal: []
-
-doc:
-  output: README.md
-  attribution:
-    allow_terms: []
-  pii:
-    allow: []
-    public_hosts: [www.superlogical.com, github.com, crates.io, raw.githubusercontent.com]
-  visuals:
-    mode: visual
-  preserve:
-    - "## Acknowledgements"
-    - "## Third-party software and assets"

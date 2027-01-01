@@ -2,7 +2,7 @@
 //! `--version-only <unix endpoint>` sends only a version read. Otherwise the probe
 //! creates its own temporary session to exercise the native snapshot and stream paths.
 use anyhow::{Context, Result, ensure};
-use rex_rune::{terminal::TerminalStream, transport, wire};
+use rex_tui::{terminal::TerminalStream, transport, wire};
 use rexrs::api::{Layout, session};
 use serde_json::json;
 use std::time::Duration;
@@ -77,7 +77,7 @@ async fn run() -> Result<()> {
         // attach to, select or create a session on the specified server.
         let socket = transport::socket(&endpoint, "/api/control", "rex.control.v1").await?;
         let mut control =
-            transport::discovery_from_socket(socket, "Rex Rune (version probe)").await?;
+            transport::discovery_from_socket(socket, "Rex TUI (version probe)").await?;
         let revision = control.welcome().api_revision;
         let info = control.call_raw("server.version", json!({})).await?;
         control.close().await?;
@@ -86,7 +86,7 @@ async fn run() -> Result<()> {
     }
     let endpoint = first.unwrap_or_else(transport::local_endpoint);
     // An ssh:// endpoint is reached through a forward of the server's socket.
-    let _tunnel = rex_rune::ssh::Tunnel::for_endpoint(&endpoint).await?;
+    let _tunnel = rex_tui::ssh::Tunnel::for_endpoint(&endpoint).await?;
     let endpoint = _tunnel
         .as_ref()
         .map_or(endpoint, |t| t.endpoint().to_owned());

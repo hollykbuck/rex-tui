@@ -149,7 +149,7 @@ pub(super) async fn receive(
         return reply(
             control,
             &call_id,
-            &Outcome::error("internal", "Rex Rune was busy; nothing was done."),
+            &Outcome::error("internal", "Rex TUI was busy; nothing was done."),
         )
         .await;
     }
@@ -176,10 +176,7 @@ pub(super) async fn expire(control: &mut Client, shared: &Shared) -> Result<()> 
         reply(
             control,
             &pending.request.call_id,
-            &Outcome::error(
-                "internal",
-                "Rex Rune did not act in time; nothing was done.",
-            ),
+            &Outcome::error("internal", "Rex TUI did not act in time; nothing was done."),
         )
         .await?;
     }

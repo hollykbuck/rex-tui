@@ -10,22 +10,19 @@ permissions:
 
 jobs:
   check:
-    name: Test & Check (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    name: Test & Check (Linux)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.99.1"
+          components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ci-tui-${{ matrix.os }}
+          key: ci-tui-linux
 
       - uses: mlugg/setup-zig@v2
         with:
@@ -38,10 +35,9 @@ jobs:
           path: |
             ${{ runner.temp }}/zig-global-cache/p
             ${{ runner.temp }}/ghostty-prefetch/*.tar.gz
-          key: zig-tui-${{ matrix.os }}-${{ hashFiles('Cargo.lock', 'mise.toml') }}
-          restore-keys: zig-tui-${{ matrix.os }}-
+          key: zig-tui-linux-${{ hashFiles('Cargo.lock', 'mise.toml') }}
+          restore-keys: zig-tui-linux-
 
-      # On Windows runners, native-tls rejects tip.files.ghostty.org; Git Bash's curl works.
       - name: Prefetch Ghostty source and Zig packages
         shell: bash
         env:
@@ -59,8 +55,14 @@ jobs:
             ${{ runner.temp }}/ghostty-prefetch/*.tar.gz
           key: ${{ steps.zig-cache.outputs.cache-primary-key }}
 
-      - name: Test rex-tui
-        run: cargo test --locked --no-default-features --features tui --bin rex-tui
+      - name: Format
+        run: cargo fmt --all -- --check
 
-      - name: Check rex-tui
-        run: cargo check --locked --no-default-features --features tui --bin rex-tui
+      - name: Clippy
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+      - name: Test rex-tui
+        run: cargo test --locked --all-targets --all-features
+
+      - name: Check protocol probes
+        run: cargo check --locked --no-default-features --bin rex-probe --bin rex-workspace-probe --bin rex-download-probe --bin rex-install-probe

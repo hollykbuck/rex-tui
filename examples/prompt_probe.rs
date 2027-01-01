@@ -1,5 +1,5 @@
-//! Production-worker half of scripts/prompt-contract.py. No UI or saved workspace.
-use rex_rune::connection::{
+//! Production-worker half of the prompt contract probe. No UI or saved workspace.
+use rex_tui::connection::{
     HostCommand, HostConnection, HostModel,
     prompt::{PromptAnswer, PromptEventKind, PromptKind, ReplyOutcome},
     wait_for_hosts,
@@ -26,7 +26,7 @@ fn ask(host: &HostConnection, generation: u64) -> anyhow::Result<()> {
     host.commands.send(HostCommand::Action {
         generation,
         request: Box::new(rexrs::api::client::Action::new("ask_input").origin("key")),
-        window: rex_rune::connection::ActionWindow::Session,
+        window: rex_tui::connection::ActionWindow::Session,
     })?;
     Ok(())
 }
@@ -114,6 +114,6 @@ fn main() -> anyhow::Result<()> {
         wait_for_hosts(Duration::from_secs(3)),
         "worker did not shut down"
     );
-    println!("Rex Rune refused by default and answered when enabled; both actions completed");
+    println!("Rex TUI refused by default and answered when enabled; both actions completed");
     Ok(())
 }

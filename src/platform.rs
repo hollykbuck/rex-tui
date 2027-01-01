@@ -5,13 +5,7 @@
 //! A `cfg` for an operating system belongs in here, not at a call site. Each function has
 //! one meaning on every platform; where a platform cannot do something, the function says
 //! so in its result instead of compiling to something that fails quietly. Nothing here
-//! depends on the UI, so the probes build without it. The app's own platform code (the
-//! primary selection, window chrome) is in `src/app/platform`.
-/// Whether releases are published for this platform: packages, an installer and signed
-/// updates. Elsewhere the client is always a source build. (`update::installer` itself is
-/// compiled only where this is true; a module cannot be chosen by a constant.)
-pub const HAS_RELEASES: bool = cfg!(target_os = "linux");
-
+//! depends on the UI, so the probes build without it.
 /// The terminal font size a fresh settings file starts from, in whole points (the
 /// Settings stepper only steps whole points), drawn at about 15 logical pixels on
 /// every platform: 11 pt off macOS (a point is 4/3 px at the 96 dpi reference, so

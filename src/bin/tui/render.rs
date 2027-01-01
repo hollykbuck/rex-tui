@@ -6,7 +6,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
 };
-use rex_rune::{
+use rex_tui::{
     connection::{HostCommand, HostConnection},
     hosts::canonical_endpoint,
     terminal::{Cell, Frame, copy_mode::CopyUnit},
@@ -1052,7 +1052,7 @@ mod tests {
         KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
     use ratatui::{Terminal, backend::TestBackend, layout::Rect};
-    use rex_rune::{
+    use rex_tui::{
         chrome_theme::ChromeTheme,
         connection::{HostCommand, HostConnection, HostModel, LayoutDrop},
         settings::Settings,
@@ -1575,7 +1575,7 @@ mod tests {
 
         let mut terminal = Terminal::new(TestBackend::new(48, 5)).unwrap();
         let unsupported = PaneBanner::Unsupported {
-            detail: "Rex Rune can't display this block's interface yet.".into(),
+            detail: "Rex TUI can't display this block's interface yet.".into(),
         };
         terminal
             .draw(|f| {
@@ -1642,9 +1642,9 @@ mod tests {
     fn tunnel_view(
         session: &str,
         block: &str,
-        role: rex_rune::connection::tunnels::TunnelRole,
-    ) -> rex_rune::connection::tunnels::TunnelView {
-        use rex_rune::connection::tunnels::{TunnelState, TunnelView};
+        role: rex_tui::connection::tunnels::TunnelRole,
+    ) -> rex_tui::connection::tunnels::TunnelView {
+        use rex_tui::connection::tunnels::{TunnelState, TunnelView};
         TunnelView {
             session: session.into(),
             block_id: block.into(),
@@ -1673,7 +1673,7 @@ mod tests {
             selected: Some("s1".into()),
             connected: true,
             connection_epoch: 7,
-            protocol: rex_rune::connection::ProtocolStats {
+            protocol: rex_tui::connection::ProtocolStats {
                 api_revision: Some(31),
                 ..Default::default()
             },
@@ -1703,7 +1703,7 @@ mod tests {
 
     #[test]
     fn forward_panel_lists_states_filters_and_keeps_selection_identity() {
-        use rex_rune::connection::tunnels::{TunnelRole, TunnelState};
+        use rex_tui::connection::tunnels::{TunnelRole, TunnelState};
         let (host, receiver) = forward_host();
         {
             let mut model = host.model.lock().unwrap();
@@ -1935,10 +1935,10 @@ mod tests {
         assert!(state.forward_panel.as_ref().unwrap().form.is_none());
         assert!(matches!(
             receiver.try_recv(),
-            Ok(HostCommand::CreateTunnel { epoch: 7, request: rex_rune::connection::tunnels::TunnelRequest::Local { session, listen, target } })
+            Ok(HostCommand::CreateTunnel { epoch: 7, request: rex_tui::connection::tunnels::TunnelRequest::Local { session, listen, target } })
                 if session == "s1"
-                    && listen == rex_rune::connection::tunnels::TunnelEndpoint::Tcp { host: "127.0.0.1".into(), port: 0 }
-                    && target == rex_rune::connection::tunnels::TunnelEndpoint::Tcp { host: "127.0.0.1".into(), port: 8080 }
+                    && listen == rex_tui::connection::tunnels::TunnelEndpoint::Tcp { host: "127.0.0.1".into(), port: 0 }
+                    && target == rex_tui::connection::tunnels::TunnelEndpoint::Tcp { host: "127.0.0.1".into(), port: 8080 }
         ));
         assert!(receiver.try_recv().is_err(), "no PTY input leaked");
 
@@ -1953,7 +1953,7 @@ mod tests {
         let form = panel.form.as_mut().unwrap();
         assert_eq!(
             form.mode,
-            rex_rune::connection::tunnels::TunnelMode::SshAgent
+            rex_tui::connection::tunnels::TunnelMode::SshAgent
         );
         form.agent_socket.clear();
         crate::input::handle_key(
@@ -1987,7 +1987,7 @@ mod tests {
             assert!(state.forward_panel.as_ref().unwrap().form.is_none());
             assert!(matches!(
                 receiver.try_recv(),
-                Ok(HostCommand::CreateTunnel { request: rex_rune::connection::tunnels::TunnelRequest::SshAgent { session, agent }, .. })
+                Ok(HostCommand::CreateTunnel { request: rex_tui::connection::tunnels::TunnelRequest::SshAgent { session, agent }, .. })
                     if session == "s1" && agent == "/tmp/agent.sock"
             ));
             assert!(receiver.try_recv().is_err(), "no PTY input leaked");
@@ -2020,7 +2020,7 @@ mod tests {
 
     #[test]
     fn forward_panel_filter_matches_fields_and_scopes_actions() {
-        use rex_rune::connection::tunnels::{TunnelRole, TunnelState};
+        use rex_tui::connection::tunnels::{TunnelRole, TunnelState};
         let (host, receiver) = forward_host();
         {
             let mut model = host.model.lock().unwrap();
@@ -2177,7 +2177,7 @@ mod tests {
 
     #[test]
     fn forward_panel_handles_unsupported_offline_and_narrow_long_addresses() {
-        use rex_rune::connection::tunnels::TunnelRole;
+        use rex_tui::connection::tunnels::TunnelRole;
         let (host, _receiver) = forward_host();
         {
             let mut model = host.model.lock().unwrap();

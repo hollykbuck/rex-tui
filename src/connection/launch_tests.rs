@@ -3,7 +3,7 @@
 use super::*;
 
 fn parse(args: &[&str]) -> std::result::Result<Options, clap::Error> {
-    Options::try_from_arguments(args, false)
+    Options::try_from_arguments(args)
 }
 
 fn strings(words: &[&str]) -> Vec<String> {
@@ -12,12 +12,12 @@ fn strings(words: &[&str]) -> Vec<String> {
 
 #[test]
 fn everything_after_exec_is_the_command_word_for_word() {
-    let htop = parse(&["rex-rune", "-e", "htop"]).unwrap();
+    let htop = parse(&["rex-tui", "-e", "htop"]).unwrap();
     assert_eq!(htop.exec, ["htop"]);
     assert!(htop.creates_session());
 
     let nano = parse(&[
-        "rex-rune", "--exec", "nano", "a b", "-x", "--", "--y", "--help",
+        "rex-tui", "--exec", "nano", "a b", "-x", "--", "--y", "--help",
     ])
     .unwrap();
     assert_eq!(
@@ -29,21 +29,21 @@ fn everything_after_exec_is_the_command_word_for_word() {
         "a `--` after the command is the command's"
     );
 
-    let equals = parse(&["rex-rune", "--exec=vim", "-e", "x"]).unwrap();
+    let equals = parse(&["rex-tui", "--exec=vim", "-e", "x"]).unwrap();
     assert_eq!(equals.exec, strings(&["vim", "-e", "x"]));
 
-    let hyphen = parse(&["rex-rune", "-e", "-weird", "--session", "x"]).unwrap();
+    let hyphen = parse(&["rex-tui", "-e", "-weird", "--session", "x"]).unwrap();
     assert_eq!(hyphen.exec, strings(&["-weird", "--session", "x"]));
     assert_eq!(
         hyphen.session, None,
-        "the command's own words are never Rex Rune's"
+        "the command's own words are never Rex TUI's"
     );
 }
 
 #[test]
 fn the_xdg_terminal_exec_shape_parses_into_one_new_session() {
     let options = parse(&[
-        "rex-rune",
+        "rex-tui",
         "--app-id=org.example.Htop",
         "--title=Htop",
         "--dir=/srv/app",
@@ -70,7 +70,7 @@ fn the_xdg_terminal_exec_shape_parses_into_one_new_session() {
 
 #[test]
 fn title_dir_and_hold_shape_the_session_without_a_command() {
-    let title = parse(&["rex-rune", "--title", "Notes"]).unwrap();
+    let title = parse(&["rex-tui", "--title", "Notes"]).unwrap();
     assert_eq!(
         title.new_session(None),
         Some(NewSession {
@@ -79,7 +79,7 @@ fn title_dir_and_hold_shape_the_session_without_a_command() {
             ..Default::default()
         })
     );
-    let untitled = parse(&["rex-rune", "-e", "htop"])
+    let untitled = parse(&["rex-tui", "-e", "htop"])
         .unwrap()
         .new_session(None)
         .unwrap();
@@ -88,7 +88,7 @@ fn title_dir_and_hold_shape_the_session_without_a_command() {
         (None, None),
         "the server names the session and its tab, which shows its program's title (#523)"
     );
-    let parse_new = parse(&["rex-rune", "--new", "work"]).unwrap();
+    let parse_new = parse(&["rex-tui", "--new", "work"]).unwrap();
     assert_eq!(
         parse_new.new_session(None).unwrap().tab_label,
         None,
@@ -99,11 +99,11 @@ fn title_dir_and_hold_shape_the_session_without_a_command() {
         "--new sessions are remembered"
     );
     assert!(
-        parse(&["rex-rune", "--dir", "/d"])
+        parse(&["rex-tui", "--dir", "/d"])
             .unwrap()
             .creates_launch_session()
     );
-    let named = parse(&["rex-rune", "--new", "work", "--title", "Logs"]).unwrap();
+    let named = parse(&["rex-tui", "--new", "work", "--title", "Logs"]).unwrap();
     let named = named.new_session(None).unwrap();
     assert_eq!(
         (named.label.as_deref(), named.tab_label.as_deref()),
@@ -111,7 +111,7 @@ fn title_dir_and_hold_shape_the_session_without_a_command() {
         "--new names the session and --title its tab"
     );
     let long = "é".repeat(MAX_LABEL_CHARS + 5);
-    let cut = parse(&["rex-rune", "--title", &long])
+    let cut = parse(&["rex-tui", "--title", &long])
         .unwrap()
         .title
         .unwrap();
@@ -120,32 +120,32 @@ fn title_dir_and_hold_shape_the_session_without_a_command() {
         "é".repeat(MAX_LABEL_CHARS),
         "cut on a character boundary"
     );
-    let controls = parse(&["rex-rune", "--title", "\ta\nb\u{1b}[1m\r"]).unwrap();
+    let controls = parse(&["rex-tui", "--title", "\ta\nb\u{1b}[1m\r"]).unwrap();
     assert_eq!(
         controls.title.as_deref(),
         Some("a b [1m"),
         "Rex refuses control characters in a label"
     );
-    let blank = parse(&["rex-rune", "--title", "\n\t"]).unwrap();
+    let blank = parse(&["rex-tui", "--title", "\n\t"]).unwrap();
     assert_eq!(
         blank.new_session(None).unwrap().label,
         None,
         "a blank title names nothing"
     );
 
-    let relative = parse(&["rex-rune", "--dir", "src/app"]).unwrap();
+    let relative = parse(&["rex-tui", "--dir", "src/app"]).unwrap();
     let expected = std::env::current_dir().unwrap().join("src/app");
     assert_eq!(relative.dir.as_deref(), expected.to_str());
     assert!(std::path::Path::new(relative.dir.as_deref().unwrap()).is_absolute());
     for unix in ["/srv/app", "/"] {
         assert_eq!(
-            parse(&["rex-rune", "--dir", unix]).unwrap().dir.as_deref(),
+            parse(&["rex-tui", "--dir", unix]).unwrap().dir.as_deref(),
             Some(unix),
             "a server path is sent as given, even from a client whose paths have drives"
         );
     }
 
-    for args in [&["rex-rune", "--hold"][..], &["rex-rune", "--app-id", "x"]] {
+    for args in [&["rex-tui", "--hold"][..], &["rex-tui", "--app-id", "x"]] {
         let options = parse(args).unwrap();
         assert!(!options.creates_session(), "{args:?}");
         assert_eq!(options.new_session(None), None, "{args:?}");
@@ -154,12 +154,12 @@ fn title_dir_and_hold_shape_the_session_without_a_command() {
 
 #[test]
 fn a_plain_launch_and_runes_own_flags_are_unchanged() {
-    let plain = parse(&["rex-rune"]).unwrap();
+    let plain = parse(&["rex-tui"]).unwrap();
     assert!(plain.exec.is_empty() && plain.dir.is_none() && plain.title.is_none());
     assert!(!plain.hold && plain.app_id.is_none() && !plain.creates_session());
 
     let snap = parse(&[
-        "rex-rune",
+        "rex-tui",
         "--session",
         "work",
         "--",
@@ -177,10 +177,10 @@ fn a_plain_launch_and_runes_own_flags_are_unchanged() {
 fn a_missing_command_and_conflicting_flags_are_usage_errors() {
     use clap::error::ErrorKind;
     for args in [
-        &["rex-rune", "-e"][..],
-        &["rex-rune", "--title", "T", "--exec"],
-        &["rex-rune", "-e", ""],
-        &["rex-rune", "--exec="],
+        &["rex-tui", "-e"][..],
+        &["rex-tui", "--title", "T", "--exec"],
+        &["rex-tui", "-e", ""],
+        &["rex-tui", "--exec="],
     ] {
         let error = parse(args)
             .err()
@@ -195,7 +195,7 @@ fn a_missing_command_and_conflicting_flags_are_usage_errors() {
         &["--hold"],
     ] {
         for other in ["--session", "--block"] {
-            let mut args = vec!["rex-rune", other, "x"];
+            let mut args = vec!["rex-tui", other, "x"];
             args.extend(flag);
             let error = parse(&args)
                 .err()
@@ -205,7 +205,7 @@ fn a_missing_command_and_conflicting_flags_are_usage_errors() {
         }
     }
     assert_eq!(
-        parse(&["rex-rune", "--dir", ""]).err().map(|e| e.kind()),
+        parse(&["rex-tui", "--dir", ""]).err().map(|e| e.kind()),
         Some(ErrorKind::ValueValidation)
     );
 }
@@ -214,11 +214,11 @@ fn a_missing_command_and_conflicting_flags_are_usage_errors() {
 fn a_command_that_is_not_unicode_is_refused_by_name() {
     let bad = crate::platform::not_unicode("a");
     for args in [
-        vec!["rex-rune".into(), "-e".into(), "cat".into(), bad.clone()],
-        vec!["rex-rune".into(), "-e".into(), bad],
-        vec!["rex-rune".into(), crate::platform::not_unicode("-e")],
+        vec!["rex-tui".into(), "-e".into(), "cat".into(), bad.clone()],
+        vec!["rex-tui".into(), "-e".into(), bad],
+        vec!["rex-tui".into(), crate::platform::not_unicode("-e")],
     ] {
-        let error = Options::try_from_arguments(args, false).err().unwrap();
+        let error = Options::try_from_arguments(args).err().unwrap();
         assert_eq!(error.kind(), clap::error::ErrorKind::InvalidUtf8);
         assert_eq!(error.exit_code(), 2);
     }
@@ -233,7 +233,7 @@ fn every_spelling_of_exec_starts_the_command() {
         &["--exec", "htop"],
         &["--exec=htop"],
     ] {
-        let mut args = vec!["rex-rune", "--title", "T"];
+        let mut args = vec!["rex-tui", "--title", "T"];
         args.extend(flag);
         args.extend(["-d", "5", "--", "--snap"]);
         let options = parse(&args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
@@ -251,8 +251,8 @@ fn every_spelling_of_exec_starts_the_command() {
         assert!(!is_exec_flag(std::ffi::OsStr::new(word)), "{word}");
     }
     for args in [
-        &["rex-rune", "-e="][..],
-        &["rex-rune", "--session", "s", "-etrue"],
+        &["rex-tui", "-e="][..],
+        &["rex-tui", "--session", "s", "-etrue"],
     ] {
         assert_eq!(
             parse(args).err().map(|e| e.exit_code()),
@@ -307,12 +307,12 @@ fn only_a_title_labels_the_tab_of_a_launched_session() {
     // #523: a label sent for an untitled tab, "Shell" included, reads as a chosen name in
     // the official clients, which then stop showing the tab's directory or program.
     for args in [
-        &["rex-rune", "-e", "htop"][..],
-        &["rex-rune", "--hold", "-e", "htop"],
-        &["rex-rune", "--dir", "/srv/app"],
-        &["rex-rune", "--new", "work"],
-        &["rex-rune", "--new", "work", "-e", "htop"],
-        &["rex-rune", "--title", "  "],
+        &["rex-tui", "-e", "htop"][..],
+        &["rex-tui", "--hold", "-e", "htop"],
+        &["rex-tui", "--dir", "/srv/app"],
+        &["rex-tui", "--new", "work"],
+        &["rex-tui", "--new", "work", "-e", "htop"],
+        &["rex-tui", "--title", "  "],
     ] {
         let params = parse(args).unwrap().new_session(None).unwrap().params(None);
         let windows = params["initial_windows"].as_array().unwrap();
@@ -324,11 +324,11 @@ fn only_a_title_labels_the_tab_of_a_launched_session() {
         );
     }
     for (args, tab) in [
-        (&["rex-rune", "--title", "Notes"][..], "Notes"),
-        (&["rex-rune", "--title", "Htop", "-e", "htop"], "Htop"),
-        (&["rex-rune", "--new", "work", "--title", "Logs"], "Logs"),
+        (&["rex-tui", "--title", "Notes"][..], "Notes"),
+        (&["rex-tui", "--title", "Htop", "-e", "htop"], "Htop"),
+        (&["rex-tui", "--new", "work", "--title", "Logs"], "Logs"),
         // A person may ask for the old default by name.
-        (&["rex-rune", "--title", "Shell"], "Shell"),
+        (&["rex-tui", "--title", "Shell"], "Shell"),
     ] {
         let params = parse(args).unwrap().new_session(None).unwrap().params(None);
         assert_eq!(
@@ -425,16 +425,9 @@ fn a_session_link_is_read_on_the_command_line() {
     use crate::session_link::{LinkHost, SessionLink};
     let link = "rex://session?host=ssh://box&session=s&tab=w";
     for args in [
-        &["rex-rune", link][..],
-        &["rex-rune", "--config", "/private/workspace.json", link],
-        &[
-            "rex-rune",
-            link,
-            "--font-size=18",
-            "--",
-            "--snap",
-            "out.png",
-        ],
+        &["rex-tui", link][..],
+        &["rex-tui", "--config", "/private/workspace.json", link],
+        &["rex-tui", link, "--font-size=18", "--", "--snap", "out.png"],
     ] {
         let options = parse(args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
         assert_eq!(
@@ -448,8 +441,8 @@ fn a_session_link_is_read_on_the_command_line() {
         );
         assert!(!options.creates_session());
     }
-    assert_eq!(parse(&["rex-rune"]).unwrap().session_link, None);
-    let snapped = parse(&["rex-rune", "--", "rex://session?host=local&session=s"]).unwrap();
+    assert_eq!(parse(&["rex-tui"]).unwrap().session_link, None);
+    let snapped = parse(&["rex-tui", "--", "rex://session?host=local&session=s"]).unwrap();
     assert_eq!(snapped.session_link, None, "after `--` it is Rune's");
 }
 
@@ -468,7 +461,7 @@ fn a_link_does_not_mix_with_flags_that_choose_or_create_a_session() {
         &["--check-update"],
         &["-e", "htop"],
     ] {
-        let mut args = vec!["rex-rune", link];
+        let mut args = vec!["rex-tui", link];
         args.extend(flag);
         let error = parse(&args)
             .err()
@@ -491,7 +484,7 @@ fn a_refused_link_is_a_usage_error_that_never_repeats_it() {
         ),
         ("https://s3cr3t.example", "not a Rex link"),
     ] {
-        let error = parse(&["rex-rune", link]).err().unwrap();
+        let error = parse(&["rex-tui", link]).err().unwrap();
         assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
         assert_eq!(error.exit_code(), 2);
         let said = error.to_string();

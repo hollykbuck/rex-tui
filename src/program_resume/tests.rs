@@ -278,7 +278,7 @@ fn reason_wording_is_pinned() {
         ),
         (
             "unknown",
-            "Not trusted. This version of Rex Rune does not know the reason.",
+            "Not trusted. This version of Rex TUI does not know the reason.",
         ),
     ];
     for (wire, text) in cases {

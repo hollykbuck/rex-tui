@@ -218,7 +218,7 @@ impl Calls {
         let host = &self.link.host;
         if verdict(&method, args.as_ref()) == Verdict::Refuse {
             return Err(refusal(format!(
-                "Rex Rune does not make {method} on {host} for an action of this computer's config."
+                "Rex TUI does not make {method} on {host} for an action of this computer's config."
             )));
         }
         if self.accepted.contains(&call_id) {
@@ -228,7 +228,7 @@ impl Calls {
         }
         if self.accepted.len() >= MAX_CALLS {
             return Err(refusal(format!(
-                "This action already made {MAX_CALLS} calls on {host}, the most Rex Rune makes for one action."
+                "This action already made {MAX_CALLS} calls on {host}, the most Rex TUI makes for one action."
             )));
         }
         if self.in_flight.is_some() {
@@ -327,7 +327,7 @@ impl Requested {
 /// The answer to an event that no action of this client is waiting on.
 pub fn stray() -> ReplyError {
     refusal(
-        "Rex Rune makes calls on another host only for one of its own running actions from this computer's config."
+        "Rex TUI makes calls on another host only for one of its own running actions from this computer's config."
             .into(),
     )
 }

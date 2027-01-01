@@ -1,8 +1,8 @@
 //! Protocol-only live probe for server-side focus history (`focus_history.reverse`, API 19+)
-//! driven by `scripts/focus-history-private.py`. Compiles with `--no-default-features` and
+//! Compiles with `--no-default-features` and
 //! refuses any socket outside a private `rex-focus-history-*` fixture directory.
 use anyhow::{Context, Result, bail, ensure};
-use rex_rune::{
+use rex_tui::{
     connection::{
         FOCUS_HISTORY_EMPTY_NOTICE, FOCUS_HISTORY_MIN_API_REVISION,
         FOCUS_HISTORY_UNSUPPORTED_NOTICE, FocusHistoryResult, FocusHistoryScope, HostCommand,
@@ -168,7 +168,7 @@ fn exercise(endpoint: &str, max_api_revision: u32) -> Result<()> {
     let host = HostConnection::spawn_with_max_revision(
         endpoint.to_owned(),
         None,
-        Some(rex_rune::connection::NewSession {
+        Some(rex_tui::connection::NewSession {
             label: Some("fh-s1".into()),
             shell: Some("/bin/sh".into()),
             ..Default::default()

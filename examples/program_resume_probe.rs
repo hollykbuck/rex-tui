@@ -1,6 +1,6 @@
-//! Metadata-only live worker probe for scripts/program-resume-private.py.
+//! Metadata-only live worker probe for program resume.
 use anyhow::{Context, Result, bail, ensure};
-use rex_rune::{
+use rex_tui::{
     connection::{HostCommand, HostConnection, HostModel, wait_for_hosts},
     program_resume::Trust,
     transport,

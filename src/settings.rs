@@ -1387,7 +1387,7 @@ fn local_host_label_from(name: &str) -> String {
 }
 
 fn hostname_label(name: &str) -> String {
-    host_label_or(name, "Rex Rune")
+    host_label_or(name, "Rex TUI")
 }
 
 fn host_label_or(name: &str, fallback: &str) -> String {
@@ -1606,8 +1606,8 @@ mod tests {
             hostname_label(&gethostname::gethostname().to_string_lossy())
         );
         assert_eq!(hostname_label("  workstation\n"), "workstation");
-        assert_eq!(hostname_label(""), "Rex Rune");
-        assert_eq!(hostname_label(" \n "), "Rex Rune");
+        assert_eq!(hostname_label(""), "Rex TUI");
+        assert_eq!(hostname_label(" \n "), "Rex TUI");
     }
 
     #[test]

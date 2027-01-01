@@ -10,7 +10,7 @@
 //! `server-pid` the probe also checks that the server closes a cancelled file. Exit 0 when every
 //! check passed.
 use anyhow::{Context, Result, bail, ensure};
-use rex_rune::{
+use rex_tui::{
     connection::{HostCommand, HostConnection, HostModel, downloads::Request},
     download::{Config, Failure, Limits, Reason, Records, State, next_id},
 };
@@ -28,8 +28,8 @@ use std::{
 const MIB: u64 = 1024 * 1024;
 
 fn main() -> Result<()> {
-    rex_rune::platform::downloads::available()?;
-    rex_rune::platform::init();
+    rex_tui::platform::downloads::available()?;
+    rex_tui::platform::init();
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -157,7 +157,7 @@ impl Probe {
             bytes == std::fs::metadata(source)?.len(),
             "reported {bytes} bytes"
         );
-        rex_rune::platform::fs::verify_download_mode(&path)?;
+        rex_tui::platform::fs::verify_download_mode(&path)?;
         let left: Vec<_> = std::fs::read_dir(&dest)?
             .map(|e| e.unwrap().file_name())
             .collect();
@@ -203,7 +203,7 @@ async fn run() -> Result<()> {
     let server_pid = args.next().map(|p| p.parse()).transpose()?;
     // Never this user's own server, however its socket is spelled.
     let resolved = |path: &std::path::Path| std::fs::canonicalize(path).unwrap_or(path.into());
-    let own = resolved(&rex_rune::platform::local::default_socket());
+    let own = resolved(&rex_tui::platform::local::default_socket());
     let disposable = endpoint
         .strip_prefix("unix://")
         .is_some_and(|path| resolved(std::path::Path::new(path)) != own);
@@ -225,7 +225,7 @@ async fn run() -> Result<()> {
     let host = HostConnection::spawn(
         endpoint,
         None,
-        Some(rex_rune::connection::NewSession {
+        Some(rex_tui::connection::NewSession {
             label: Some("rex-download-probe".into()),
             shell: None,
             ..Default::default()
@@ -369,7 +369,7 @@ async fn run() -> Result<()> {
         std::fs::create_dir_all(&real)?;
         let link = probe.work.join("dest-link");
         let _ = std::fs::remove_file(&link);
-        rex_rune::platform::fs::download_probe_symlink(&real, &link)?;
+        rex_tui::platform::fs::download_probe_symlink(&real, &link)?;
         let id = probe.start(&source.join("small.txt"), &link);
         let State::Failed(Failure::Destination(message)) = probe.finish(id).await? else {
             bail!("not refused: {:?}", probe.state(id));

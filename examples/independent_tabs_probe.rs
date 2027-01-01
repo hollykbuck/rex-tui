@@ -1,7 +1,7 @@
 //! Two production host workers on the disposable server independent-tabs-private.py
 //! starts: independent choices in one session (#237) or transfers between two.
 use anyhow::{Context, Result, ensure};
-use rex_rune::{
+use rex_tui::{
     connection::{
         Command, Connection, HostCommand, HostConnection, HostModel, HumanClose, LayoutDrop,
         NewSession,
@@ -319,7 +319,7 @@ fn main() -> Result<()> {
     if let Some(revision) = args.get(3) {
         transfers(&endpoint, revision.parse()?)?;
         ensure!(
-            rex_rune::connection::wait_for_hosts(Duration::from_secs(3)),
+            rex_tui::connection::wait_for_hosts(Duration::from_secs(3)),
             "workers did not stop"
         );
         println!("API {revision}: transfer checks passed");
@@ -329,7 +329,7 @@ fn main() -> Result<()> {
     let a = HostConnection::spawn(
         endpoint.clone(),
         None,
-        Some(rex_rune::connection::NewSession {
+        Some(rex_tui::connection::NewSession {
             label: Some("tabs".into()),
             shell: Some("/bin/sh".into()),
             ..Default::default()
@@ -460,7 +460,7 @@ fn main() -> Result<()> {
     drop(a);
     drop(b);
     ensure!(
-        rex_rune::connection::wait_for_hosts(Duration::from_secs(3)),
+        rex_tui::connection::wait_for_hosts(Duration::from_secs(3)),
         "workers did not stop"
     );
     println!(

@@ -1,6 +1,6 @@
 //! Chrome and terminal theme resolution and interactive theme picker state.
 use ratatui::{style::Color, widgets::ListState};
-use rex_rune::{
+use rex_tui::{
     chrome_theme::{BUILTINS as CHROME_BUILTINS, ChromeTheme},
     connection::{HostCommand, HostConnection},
     settings::{Settings, TerminalThemeChoice},

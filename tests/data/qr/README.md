@@ -13,7 +13,5 @@ capacities of all ten versions (14, 26, 42, 62, 84, 106, 122, 152, 180, 213); an
 capacity plus one for versions 1–9. Boundary data cycles ASCII bytes 33–122 to
 exercise byte mode, interleaving and mixed-length blocks without encoding guesswork.
 
-Own-mask agreement is reported separately, not forced. See
-`docs/parity-2026-11/M3.3-pair-device.md` for scoring differences and independent
-zbar decoding of our symbols and the rendered app dialog. `scripts/qr-verify.py`
-is not a CI Rust test: it needs external `zbarimg` and ImageMagick.
+Own-mask agreement is reported separately, not forced. The Rust tests in
+`src/qr/tests.rs` compare every matrix against these independent references.

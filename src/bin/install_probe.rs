@@ -1,6 +1,6 @@
 //! Drives only the generated, fake-Rex loopback fixture; never a saved SSH host.
 use anyhow::{Context, Result, bail, ensure};
-use rex_rune::ssh::{
+use rex_tui::ssh::{
     Problem, Target, Tunnel, hostkey,
     install::{self, Answer, Event, Run},
 };
@@ -40,11 +40,11 @@ async fn main() -> Result<()> {
                 .as_deref()
                 == Some(work.join("bin").as_path())
             && !rex.symlink_metadata()?.is_symlink()
-            && std::fs::read_to_string(&rex)?.starts_with("#!/bin/sh\n# Rex Rune fixture ONLY\n"),
+            && std::fs::read_to_string(&rex)?.starts_with("#!/bin/sh\n# Rex TUI fixture ONLY\n"),
         "Refusing to run without the private fake Rex fixture"
     );
     match mode.as_str() {
-        "lookup" => match rex_rune::ssh::resolve(&target, None).await {
+        "lookup" => match rex_tui::ssh::resolve(&target, None).await {
             Ok(_) => println!("sock"),
             Err(error) => match Problem::from_error(&error) {
                 Some(Problem::NoServer(facts)) => {
@@ -71,12 +71,12 @@ async fn main() -> Result<()> {
                 .endpoint()
                 .strip_prefix("unix://")
                 .context("Unix forward required")?;
-            let _connection = rex_rune::platform::local::connect(Path::new(address)).await?;
+            let _connection = rex_tui::platform::local::connect(Path::new(address)).await?;
             tokio::time::sleep(Duration::from_millis(500)).await;
             println!("forwarded");
         }
         "start" => {
-            rex_rune::ssh::setup::start_personal(endpoint, None).await?;
+            rex_tui::ssh::setup::start_personal(endpoint, None).await?;
             println!("fake start accepted");
         }
         "install" => {

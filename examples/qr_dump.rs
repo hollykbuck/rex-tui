@@ -3,7 +3,7 @@
 use std::io::{self, Write};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args_os().nth(1).ok_or("expected input file")?;
-    let symbol = rex_rune::qr::encode(&std::fs::read(path)?)?;
+    let symbol = rex_tui::qr::encode(&std::fs::read(path)?)?;
     let size = symbol.size() + 8;
     let mut out = io::BufWriter::new(io::stdout().lock());
     writeln!(out, "P1\n{size} {size}")?;

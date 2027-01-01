@@ -1,6 +1,6 @@
 //! Drive the production host worker against the disposable server from undo-close-private.py.
 use anyhow::{Context, Result, ensure};
-use rex_rune::{
+use rex_tui::{
     connection::{
         Command, Connection, DEFAULT_UNDO_CLOSE_SECS, HostCommand, HostConnection, HostModel,
         HumanClose, UNDO_CLOSE_MIN_API_REVISION, UNDO_CLOSE_REQUIRES_API,
@@ -210,7 +210,7 @@ fn main() -> Result<()> {
     let host = HostConnection::spawn(
         args[1].clone(),
         None,
-        Some(rex_rune::connection::NewSession {
+        Some(rex_tui::connection::NewSession {
             label: Some("original".into()),
             shell: Some("/bin/sh".into()),
             ..Default::default()
@@ -357,7 +357,7 @@ fn main() -> Result<()> {
     }
     drop(host);
     ensure!(
-        rex_rune::connection::wait_for_hosts(Duration::from_secs(3)),
+        rex_tui::connection::wait_for_hosts(Duration::from_secs(3)),
         "worker did not stop"
     );
     Ok(())

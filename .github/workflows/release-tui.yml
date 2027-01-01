@@ -11,24 +11,8 @@ permissions:
 
 jobs:
   build:
-    name: Build (${{ matrix.target }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: linux-x86_64
-            bin_name: rex-tui
-            archive_ext: tar.gz
-          - os: windows-latest
-            target: windows-x86_64
-            bin_name: rex-tui.exe
-            archive_ext: zip
-          - os: macos-latest
-            target: macos-arm64
-            bin_name: rex-tui
-            archive_ext: tar.gz
-    runs-on: ${{ matrix.os }}
+    name: Build (linux-x86_64)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -38,7 +22,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: tui-${{ matrix.target }}
+          key: tui-linux-x86_64
 
       - uses: mlugg/setup-zig@v2
         with:
@@ -51,10 +35,9 @@ jobs:
           path: |
             ${{ runner.temp }}/zig-global-cache/p
             ${{ runner.temp }}/ghostty-prefetch/*.tar.gz
-          key: zig-tui-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'mise.toml') }}
-          restore-keys: zig-tui-${{ matrix.target }}-
+          key: zig-tui-linux-x86_64-${{ hashFiles('Cargo.lock', 'mise.toml') }}
+          restore-keys: zig-tui-linux-x86_64-
 
-      # On Windows runners, native-tls rejects tip.files.ghostty.org; Git Bash's curl works.
       - name: Prefetch Ghostty source and Zig packages
         shell: bash
         env:
@@ -73,33 +56,26 @@ jobs:
           key: ${{ steps.zig-cache.outputs.cache-primary-key }}
 
       - name: Test rex-tui
-        run: cargo test --locked --no-default-features --features tui --bin rex-tui
+        run: cargo test --locked --all-targets --all-features
 
       - name: Build release rex-tui
         env:
           CARGO_PROFILE_RELEASE_LTO: thin
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
           CARGO_PROFILE_RELEASE_STRIP: symbols
-        run: cargo build --locked --release --no-default-features --features tui --bin rex-tui
+        run: cargo build --locked --release --bin rex-tui
 
       - name: Package (tar.gz)
-        if: matrix.archive_ext == 'tar.gz'
         shell: bash
         run: |
           mkdir -p dist
-          cp "target/release/${{ matrix.bin_name }}" dist/
-          tar -C dist -czf "rex-tui-${{ matrix.target }}.tar.gz" "${{ matrix.bin_name }}"
-
-      - name: Package (zip)
-        if: matrix.archive_ext == 'zip'
-        shell: pwsh
-        run: |
-          Compress-Archive -Path "target/release/${{ matrix.bin_name }}" -DestinationPath "rex-tui-${{ matrix.target }}.zip" -Force
+          cp target/release/rex-tui dist/
+          tar -C dist -czf rex-tui-linux-x86_64.tar.gz rex-tui
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rex-tui-${{ matrix.target }}
-          path: rex-tui-${{ matrix.target }}.${{ matrix.archive_ext }}
+          name: rex-tui-linux-x86_64
+          path: rex-tui-linux-x86_64.tar.gz
 
   release:
     name: Publish GitHub Release

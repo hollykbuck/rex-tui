@@ -185,18 +185,13 @@ pub struct Options {
 }
 
 impl Options {
-    /// The command line of this process. Started through the old `rex-linux` name, it names
-    /// itself that way: the 0.7.x updater and older scripts check that `--version` prints
-    /// exactly `rex-linux X.Y.Z` before they install or accept the binary.
+    /// The command line of this process.
     pub fn from_command_line() -> Self {
-        Self::from_arguments(std::env::args_os(), crate::legacy::invoked_as_legacy())
+        Self::from_arguments(std::env::args_os())
     }
 
-    fn from_arguments(
-        arguments: impl IntoIterator<Item = std::ffi::OsString>,
-        legacy_name: bool,
-    ) -> Self {
-        Self::try_from_arguments(arguments, legacy_name).unwrap_or_else(|error| error.exit())
+    fn from_arguments(arguments: impl IntoIterator<Item = std::ffi::OsString>) -> Self {
+        Self::try_from_arguments(arguments).unwrap_or_else(|error| error.exit())
     }
 
     /// A command line (program name first) as this process reads it. Everything after the
@@ -205,13 +200,9 @@ impl Options {
     /// only those after a `--` that comes before it.
     pub fn try_from_arguments(
         arguments: impl IntoIterator<Item = impl Into<std::ffi::OsString>>,
-        legacy_name: bool,
     ) -> std::result::Result<Self, clap::Error> {
         use clap::{CommandFactory as _, FromArgMatches as _};
         let mut command = Self::command();
-        if legacy_name {
-            command = command.name(crate::legacy::NAME);
-        }
         let mut arguments: Vec<std::ffi::OsString> =
             arguments.into_iter().map(Into::into).collect();
         let exec = split_exec(&mut arguments);
@@ -243,17 +234,6 @@ impl Options {
             options.session_link = Some(parsed);
         }
         Ok(options)
-    }
-
-    /// What `--version` prints, under the current name or the old one.
-    #[cfg(test)]
-    fn version_line(legacy_name: bool) -> String {
-        use clap::CommandFactory as _;
-        let mut command = Self::command();
-        if legacy_name {
-            command = command.name(crate::legacy::NAME);
-        }
-        command.render_version()
     }
 }
 
@@ -709,7 +689,7 @@ pub const ACTION_NOT_ALIGNED: &str =
     "Action not sent: Rex could not make the tab on screen active. Try it again.";
 
 /// What the person is told when the server took a stop request.
-const STOP_ACCEPTED: &str = "Server stop accepted. Rex Rune will not start it again.";
+const STOP_ACCEPTED: &str = "Server stop accepted. Rex TUI will not start it again.";
 
 /// How a person's Reload config ([`HostCommand::ReloadConfig`]) ended. The worker does not
 /// know whose server it is; the UI names it.
@@ -2592,7 +2572,7 @@ async fn refresh_background_within(
 
 /// Refresh `id`'s view for a passive event or post-request sync without altering
 /// server-side focus history when this connection is already attached to `id` on API 19+.
-/// Unattached sessions keep using `session.view` so Rex Rune never joins unopened or
+/// Unattached sessions keep using `session.view` so Rex TUI never joins unopened or
 /// explicitly detached sessions.
 async fn refresh_for_event(
     control: &mut Client,

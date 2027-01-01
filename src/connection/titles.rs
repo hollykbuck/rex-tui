@@ -460,8 +460,8 @@ mod tests {
         assert_eq!(directory("/etc", Some("")), "/etc");
         // 24 characters fit; one more keeps the folders that do.
         assert_eq!(
-            directory("/home/u/repos/rex-rune/src/app", home),
-            "~/repos/rex-rune/src/app"
+            directory("/home/u/repos/rex-tui/src/app", home),
+            "~/repos/rex-tui/src/app"
         );
         assert_eq!(
             directory("/home/u/.cache/agent-ws/rex-parity/c", home),

@@ -3,38 +3,21 @@ rust = { version = "1.99.1", components = "clippy,rustfmt" }
 zig = "0.17.1"
 
 [tasks.build]
-description = "Build the release application"
-run = "cargo build --locked --release --bin rex-rune && touch target/release/.rex-rune-build.stamp"
+description = "Build the release TUI application"
+run = "cargo build --locked --release --bin rex-tui && touch target/release/.rex-tui-build.stamp"
 sources = [
     "Cargo.toml",
     "Cargo.lock",
     "src/**/*",
-    "resources/icons/256x256/apps/dev.shuv.rex-rune.png",
-    "vendor/rune/crates/rune/**/*",
     "vendor/rexrs/Cargo.toml",
     "vendor/rexrs/src/**/*",
     "vendor/ghostty-vt/**/*",
-    "vendor/fontique/Cargo.toml",
-    "vendor/fontique/src/**/*",
 ]
-outputs = ["target/release/rex-rune", "target/release/.rex-rune-build.stamp"]
-
-[tasks.install]
-description = "Build Rex Rune and install it with a launcher for the current user"
-depends = ["build"]
-run = "bash scripts/install-desktop.sh --copy"
-
-[tasks.uninstall]
-description = "Remove the current user's Rex Rune installation"
-run = "bash scripts/install-desktop.sh --uninstall"
+outputs = ["target/release/rex-tui", "target/release/.rex-tui-build.stamp"]
 
 [tasks.test]
-description = "Run unit and headless UI tests"
-run = "cargo test --locked --all-features"
-
-[tasks.smoke]
-description = "Build rex-probe from this checkout and check a missing or stale socket never runs Rex"
-run = "python3 scripts/connection-only-smoke.py"
+description = "Run library, TUI and probe tests"
+run = "cargo test --locked --all-targets --all-features"
 
 [tasks.fmt]
 description = "Check Rust formatting"
@@ -53,6 +36,6 @@ description = "Run all repository checks"
 run = """
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked --all-features
+cargo test --locked --all-targets --all-features
 cargo test --manifest-path vendor/rexrs/Cargo.toml --all-features
 """

@@ -5,7 +5,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
 };
-use rex_rune::{
+use rex_tui::{
     connection::{
         HostCommand, HostConnection,
         tunnels::{TunnelMode, TunnelRole, TunnelState, TunnelView},
@@ -1283,11 +1283,11 @@ fn readable_on(color: Color, bg: Color, floor: f32) -> Color {
     if let (Color::Rgb(r, g, b), Color::Rgb(br, bg_, bb)) = (color, bg) {
         let ink = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
         let background = (u32::from(br) << 16) | (u32::from(bg_) << 8) | u32::from(bb);
-        if rex_rune::color::contrast(ink, background) >= floor {
+        if rex_tui::color::contrast(ink, background) >= floor {
             return color;
         }
-        let dark = !rex_rune::color::is_light(background);
-        crate::theme::rgb_color(rex_rune::color::readable_tone(
+        let dark = !rex_tui::color::is_light(background);
+        crate::theme::rgb_color(rex_tui::color::readable_tone(
             ink,
             &[background],
             dark,
@@ -1383,7 +1383,7 @@ pub(crate) fn render_forward_panel(
 
     let supported = snap
         .api_revision
-        .is_none_or(|rev| rev >= rex_rune::connection::tunnels::MIN_API_REVISION);
+        .is_none_or(|rev| rev >= rex_tui::connection::tunnels::MIN_API_REVISION);
     if !snap.connected && rows.is_empty() {
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
@@ -1398,7 +1398,7 @@ pub(crate) fn render_forward_panel(
             Paragraph::new(Line::from(Span::styled(
                 format!(
                     "  This server does not support tunnel blocks (requires Rex Server API {} or newer).",
-                    rex_rune::connection::tunnels::MIN_API_REVISION
+                    rex_tui::connection::tunnels::MIN_API_REVISION
                 ),
                 Style::default().fg(readable_on(theme.warning, theme.popover, 4.5)),
             )))
@@ -1666,7 +1666,7 @@ mod tests {
     use super::{SettingsSection, forward_role_style, forward_state_style};
     use crate::theme::TuiTheme;
     use ratatui::style::Color;
-    use rex_rune::{
+    use rex_tui::{
         chrome_theme::BUILTINS,
         color::contrast,
         connection::tunnels::{TunnelRole, TunnelState},

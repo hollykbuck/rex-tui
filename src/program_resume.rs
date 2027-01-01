@@ -128,7 +128,7 @@ impl Reason {
             Self::ConfigIncomplete => {
                 "The host's init.lua did not finish loading, so nothing is trusted."
             }
-            Self::Unrecognised => "Not trusted. This version of Rex Rune does not know the reason.",
+            Self::Unrecognised => "Not trusted. This version of Rex TUI does not know the reason.",
             Self::Unstated => "Not trusted.",
         }
     }

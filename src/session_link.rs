@@ -81,8 +81,8 @@ impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::NotRex => "This is not a Rex link.",
-            Self::Pair => "Rex Rune does not support pairing links.",
-            Self::UnknownKind => "Rex Rune does not open this kind of Rex link.",
+            Self::Pair => "Rex TUI does not support pairing links.",
+            Self::UnknownKind => "Rex TUI does not open this kind of Rex link.",
             Self::TooLong => "This Rex link is too long to open.",
             Self::BadCharacter => "This Rex link contains spaces or characters a link cannot have.",
             Self::Authority => {
@@ -90,11 +90,11 @@ impl fmt::Display for Refusal {
             }
             Self::PathOrFragment => "This Rex link has a path or fragment it should not have.",
             Self::Malformed => "This Rex link is malformed.",
-            Self::UnknownKey => "This Rex link has a setting Rex Rune does not know.",
+            Self::UnknownKey => "This Rex link has a setting Rex TUI does not know.",
             Self::RepeatedKey => "This Rex link gives the same setting twice.",
             Self::MissingHost => "This Rex link does not name a host.",
             Self::MissingSession => "This Rex link does not name a session.",
-            Self::BadHost => "This Rex link names a host Rex Rune cannot read.",
+            Self::BadHost => "This Rex link names a host Rex TUI cannot read.",
             Self::BadSession => "This Rex link names a session ID Rex does not use.",
             Self::BadTab => "This Rex link names a tab ID Rex does not use.",
         })

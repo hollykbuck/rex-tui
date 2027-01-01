@@ -1,5 +1,5 @@
-//! Read-only production-worker measurement. Use only with scripts/status-sweep-private.py.
-use rex_rune::connection::{HostCommand, HostConnection};
+//! Read-only production-worker measurement. Use only against a private scratch server.
+use rex_tui::connection::{HostCommand, HostConnection};
 use serde_json::json;
 use std::time::{Duration, Instant};
 

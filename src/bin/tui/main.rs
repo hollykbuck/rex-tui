@@ -24,7 +24,7 @@ use crossterm::{
     },
 };
 use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect};
-use rex_rune::{
+use rex_tui::{
     connection::{Command, HostCommand, HostConnection, NewSession},
     hosts::canonical_endpoint,
     settings::Settings,

@@ -1,11 +1,11 @@
-//! Run with scripts/prompt-acceptance.py, never against a configured server.
+//! Requires a private Rex fixture, never a configured server.
 use anyhow::{Context, Result, ensure};
 use ghostty_vt::{
     Terminal,
     screen::{CellSemanticContent, RowSemanticPrompt},
     terminal::{Point, PointCoordinate},
 };
-use rex_rune::{
+use rex_tui::{
     connection::{Command, HostConnection},
     terminal::TerminalStream,
     transport, wire,
@@ -70,7 +70,7 @@ async fn wait_file(path: &Path) -> Result<()> {
 }
 
 #[test]
-#[ignore = "starts sessions: use scripts/prompt-acceptance.py's private server"]
+#[ignore = "starts sessions: requires a private Rex fixture"]
 fn osc133_survives_rex_snapshot_and_live_stream() -> Result<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -79,7 +79,8 @@ fn osc133_survives_rex_snapshot_and_live_stream() -> Result<()> {
 }
 
 async fn run() -> Result<()> {
-    let work = std::env::var("REX_PROMPT_WORK").context("use scripts/prompt-acceptance.py")?;
+    let work = std::env::var("REX_PROMPT_WORK")
+        .context("set REX_PROMPT_WORK to the private fixture folder")?;
     let work = Path::new(&work).canonicalize()?;
     let endpoint = format!("unix://{}", work.join("rex.sock").display());
     ensure!(
@@ -289,7 +290,7 @@ async fn run() -> Result<()> {
         );
         drop(host);
         ensure!(
-            rex_rune::connection::wait_for_hosts(Duration::from_secs(5)),
+            rex_tui::connection::wait_for_hosts(Duration::from_secs(5)),
             "worker did not stop"
         );
         println!("worker viewport prompts={visited:?}; input_events=0; server windows unchanged");

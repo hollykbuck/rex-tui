@@ -1,6 +1,6 @@
 //! The tab this client shows in each session (#237). Rex keeps one active tab per session for
 //! every client, so following it would move this window whenever another client opens or
-//! switches a tab. Like the macOS client, Rex Rune keeps its own: the server's choice is only
+//! switches a tab. Like the macOS client, Rex TUI keeps its own: the server's choice is only
 //! where a session starts, and only this client's own requests change it afterwards.
 //!
 //! [`HostModel::local_tabs`] is written by the host worker alone: [`HostModel::settle_tabs`]

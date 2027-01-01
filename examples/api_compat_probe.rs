@@ -1,8 +1,8 @@
-//! Live worker probe for scripts/api-compat-private.py.
+//! Live worker probe for API compatibility checks.
 //! Exercises down-negotiation, creation keys and the API 32-41 wire changes against a private
 //! disposable server.
 use anyhow::{Context, Result, bail, ensure};
-use rex_rune::{
+use rex_tui::{
     connection::{HostCommand, HostConnection, HostModel, wait_for_hosts},
     layout, transport,
 };
@@ -43,7 +43,7 @@ fn wait<T>(host: &HostConnection, what: &str, read: impl Fn(&HostModel) -> Optio
     }
 }
 
-fn frame_text(frame: &rex_rune::terminal::Frame) -> String {
+fn frame_text(frame: &rex_tui::terminal::Frame) -> String {
     let total = usize::from(frame.rows) * usize::from(frame.cols);
     if total == 0 {
         return String::new();

@@ -2,7 +2,7 @@
 //! quiet-close-private.py: the "If a program is running" check sees a fresh shell as idle and a
 //! program in front as busy, and a silent close held for 600 s comes back with Undo close.
 use anyhow::{Context, Result, ensure};
-use rex_rune::{
+use rex_tui::{
     connection::{
         Command, Connection, HostCommand, HostConnection, HostModel, HumanClose,
         MAX_UNDO_CLOSE_SECS,
@@ -85,7 +85,7 @@ fn main() -> Result<()> {
     let host = HostConnection::spawn(
         args[1].clone(),
         None,
-        Some(rex_rune::connection::NewSession {
+        Some(rex_tui::connection::NewSession {
             label: Some("quiet".into()),
             shell: Some("/bin/sh".into()),
             ..Default::default()
@@ -172,7 +172,7 @@ fn main() -> Result<()> {
 
     drop(host);
     ensure!(
-        rex_rune::connection::wait_for_hosts(Duration::from_secs(3)),
+        rex_tui::connection::wait_for_hosts(Duration::from_secs(3)),
         "worker did not stop"
     );
     Ok(())

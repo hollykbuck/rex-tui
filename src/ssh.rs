@@ -341,7 +341,7 @@ impl Target {
             Some(offer @ (SetupOffer::Start | SetupOffer::Install)) => {
                 format!("Choose {} to review setup.", offer.label())
             }
-            _ => "Set up Rex on the host by hand; see docs/hosts.md.".into(),
+            _ => "Set up Rex on the host by hand; see docs/tui.md#ssh-hosts.".into(),
         };
         let message = format!(
             "No Rex server found on {} for {user}: nothing in {user}'s runtime directory, /run/rex or /var/run/rex. Attachment never starts a server. {guide} If a server already runs elsewhere, name its socket in the SSH endpoint.",
@@ -1088,7 +1088,7 @@ mod tests {
             );
             let message = target.missing_server(facts).to_string();
             assert!(message.contains("Attachment never starts a server"));
-            assert!(message.contains(expected.map_or("docs/hosts.md", SetupOffer::label)));
+            assert!(message.contains(expected.map_or("docs/tui.md#ssh-hosts", SetupOffer::label)));
         }
         assert_eq!(
             Facts::parse("me Linux 1009 rex").unwrap(),

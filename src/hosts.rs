@@ -1,6 +1,6 @@
 //! Pure shared-hosts core: parsing Rex `hosts.list` records while preserving unknown fields,
 //! expanding `-S`-style endpoints, canonical endpoint comparison, and deterministic five-rule
-//! reconciliation against Rex Rune's saved host list.
+//! reconciliation against Rex TUI's saved host list.
 use crate::settings::{Host, SharedLink, validate_host};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
@@ -44,7 +44,7 @@ impl SharedHost {
     }
 
     /// Whether this record was declared in Rex's configuration (e.g. `init.lua:<line>`).
-    /// Declared hosts are always read-only in Rex Rune.
+    /// Declared hosts are always read-only in Rex TUI.
     pub fn is_declared(&self) -> bool {
         self.source.is_some()
     }
@@ -442,7 +442,7 @@ fn non_source_expanded_canon(record: &SharedHost, source_canon: &str) -> Vec<Str
         .collect()
 }
 
-/// Reconcile Rex Rune's saved `local_hosts` against a successfully read `list` from
+/// Reconcile Rex TUI's saved `local_hosts` against a successfully read `list` from
 /// `source_endpoint`, applying the five rules in exact order:
 /// 1. Suppress any shared record whose `host_id` equals `local_host_id` OR whose endpoints all
 ///    resolve to `source_endpoint` itself (e.g. an `init.lua` declaration omitting `host_id`).

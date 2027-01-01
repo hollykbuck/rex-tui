@@ -1,8 +1,8 @@
 //! Protocol-only live probe for terminal listening ports (API 15-16) driven by
-//! `scripts/ports-private.py`. Compiles with `--no-default-features` and refuses any socket
+//! Compiles with `--no-default-features` and refuses any socket
 //! outside a private `rex-ports-*` fixture directory.
 use anyhow::{Context, Result, bail, ensure};
-use rex_rune::{
+use rex_tui::{
     connection::{HostCommand, HostConnection, HostModel, wait_for_hosts},
     platform,
     ports::{PORTS_EVENTS_MIN_API_REVISION, PORTS_MIN_API_REVISION, PortSnapshot, PortsStatus},

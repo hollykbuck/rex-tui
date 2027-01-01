@@ -2,9 +2,9 @@
 //!
 //! | Folder | Linux and other Unix | macOS | Windows |
 //! | --- | --- | --- | --- |
-//! | settings | `$XDG_CONFIG_HOME/rex-rune` (`~/.config/rex-rune`) | `~/Library/Application Support/rex-rune` | `%APPDATA%\rex-rune` (`<home>\AppData\Roaming\rex-rune`) |
-//! | state | `$XDG_STATE_HOME/rex-rune` (`~/.local/state/rex-rune`) | `~/Library/Application Support/rex-rune` | `%LOCALAPPDATA%\rex-rune` (`<home>\AppData\Local\rex-rune`) |
-//! | runtime | `$XDG_RUNTIME_DIR/rex-rune`, else `<tmp>/rex-rune-<uid>` | `<tmp>/rex-rune-<uid>` | `<state>/runtime` |
+//! | settings | `$XDG_CONFIG_HOME/rex-tui` (`~/.config/rex-tui`) | `~/Library/Application Support/rex-tui` | `%APPDATA%\rex-tui` (`<home>\AppData\Roaming\rex-tui`) |
+//! | state | `$XDG_STATE_HOME/rex-tui` (`~/.local/state/rex-tui`) | `~/Library/Application Support/rex-tui` | `%LOCALAPPDATA%\rex-tui` (`<home>\AppData\Local\rex-tui`) |
+//! | runtime | `$XDG_RUNTIME_DIR/rex-tui`, else `<tmp>/rex-tui-<uid>` | `<tmp>/rex-tui-<uid>` | `<state>/runtime` |
 //! | home | `$HOME` | `$HOME` | `%USERPROFILE%` |
 //!
 //! Settings are `workspace.json` and `shortcuts.json`; state is `update.json` and
@@ -17,7 +17,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 /// The folder name this client uses under each base folder.
-pub const APP: &str = "rex-rune";
+pub const APP: &str = "rex-tui";
 
 /// The user's home folder, or an empty path when the environment names none. On Windows
 /// that is `USERPROFILE`, else `HOMEDRIVE` and `HOMEPATH` together, as Rune resolves it.
@@ -134,16 +134,6 @@ pub fn runtime() -> PathBuf {
     state().join("runtime")
 }
 
-/// The folders that held `rex-linux` folders through 0.7.x, for the one-time move in
-/// [`crate::legacy`]. Empty where that client never ran.
-pub fn legacy_bases() -> Vec<PathBuf> {
-    if cfg!(target_os = "linux") {
-        vec![config_base(), state_base()]
-    } else {
-        Vec::new()
-    }
-}
-
 /// Ghostty's own themes where they are not under a data folder: on macOS, inside the app.
 /// Empty elsewhere, and when Ghostty is not installed there.
 pub fn ghostty_app_themes() -> Option<PathBuf> {
@@ -257,10 +247,6 @@ mod tests {
                 assert_eq!(config(), support);
             }
             assert_eq!(state(), support);
-            assert!(legacy_bases().is_empty(), "rex-linux never ran on macOS");
-        }
-        if cfg!(target_os = "linux") {
-            assert_eq!(legacy_bases().len(), 2);
         }
         #[cfg(unix)]
         {
@@ -294,7 +280,6 @@ mod tests {
                 state(),
                 windows_base(std::env::var_os("LOCALAPPDATA"), "Local").join(APP)
             );
-            assert!(legacy_bases().is_empty());
         }
     }
 

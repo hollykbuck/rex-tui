@@ -39,7 +39,7 @@ pub const FLAGS: &[FlagDeclaration] = &[FlagDeclaration {
     default_enabled: false,
     local_opt_in: "any user via Settings -> Experimental (local workspace.json only)",
     promotion_authority: "shuv1337 (owner sign-off on recorded evidence)",
-    evidence_doc: "docs/plans/local-multi-server-viewport-spike.md",
+    evidence_doc: "docs/tui-configuration.md",
 }];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

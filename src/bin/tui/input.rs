@@ -10,7 +10,7 @@ use crossterm::{
     terminal::SetTitle,
 };
 use ratatui::{layout::Rect, widgets::ListState};
-use rex_rune::{
+use rex_tui::{
     connection::{
         Command, HostCommand, HostConnection, HumanClose, LayoutDrop, OwnMode,
         tailscale::TailscaleAction, tunnels::TunnelMode,
@@ -609,7 +609,7 @@ fn submit_forward_form(
     state: &mut TuiState,
     form: &mut ForwardFormState,
 ) -> bool {
-    let result = (|| -> Result<rex_rune::connection::tunnels::TunnelRequest, String> {
+    let result = (|| -> Result<rex_tui::connection::tunnels::TunnelRequest, String> {
         let Some(session) = snap.session_id.as_deref() else {
             return Err("No session is selected".into());
         };
@@ -859,7 +859,7 @@ fn handle_forward_panel_key(
             if let Some(index) = panel.list.selected()
                 && let Some(view) = rows.get(index)
             {
-                if view.state == rex_rune::connection::tunnels::TunnelState::Active
+                if view.state == rex_tui::connection::tunnels::TunnelState::Active
                     && view.owner.is_some()
                 {
                     state.copy_notice =

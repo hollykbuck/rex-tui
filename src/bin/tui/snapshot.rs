@@ -1,6 +1,6 @@
 //! Server model snapshot capture, tab status indicators, and pane layout calculations.
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use rex_rune::{
+use rex_tui::{
     connection::{
         Command, DEFAULT_TAB_LABEL, HostCommand, HostConnection, HostModel,
         activity::{DesktopNotice, ProgramState, TerminalProgress},
@@ -95,7 +95,7 @@ pub(crate) fn pane_banner(window: &rexrs::api::session::Window, block: &str) -> 
             .availability
             .as_ref()
             .and_then(availability_detail)
-            .unwrap_or_else(|| "Rex Rune can't display this block's interface yet.".into());
+            .unwrap_or_else(|| "Rex TUI can't display this block's interface yet.".into());
         return Some(PaneBanner::Unsupported { detail });
     }
     let availability = b.availability.as_ref()?;
@@ -630,7 +630,7 @@ pub(crate) fn tab_indicator(
     window: &rexrs::api::session::Window,
     activity: &HashMap<
         String,
-        std::collections::BTreeMap<String, rex_rune::connection::activity::StatusRecord>,
+        std::collections::BTreeMap<String, rex_tui::connection::activity::StatusRecord>,
     >,
     progress: &HashMap<String, TerminalProgress>,
 ) -> TabIndicator {
@@ -778,7 +778,7 @@ mod tests {
         pane_banner, sync_pane_sizes,
     };
     use ratatui::layout::Rect;
-    use rex_rune::connection::{Command, HostCommand, HostConnection, HostModel, activity};
+    use rex_tui::connection::{Command, HostCommand, HostConnection, HostModel, activity};
     use rexrs::api::session::{Availability, Layer, LayerBlock, ViewLayoutNode, Window};
     use std::{
         collections::HashMap,
@@ -878,7 +878,7 @@ mod tests {
         assert_eq!(
             pane_banner(&unsupported, "block:b"),
             Some(PaneBanner::Unsupported {
-                detail: "Rex Rune can't display this block's interface yet.".into()
+                detail: "Rex TUI can't display this block's interface yet.".into()
             })
         );
 

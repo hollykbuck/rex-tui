@@ -66,8 +66,8 @@ mod tests {
     fn a_tool_is_its_own_name_unless_only_an_app_has_it() {
         // No app carries this, anywhere.
         assert_eq!(
-            program("rex-rune-no-such-tool"),
-            Path::new("rex-rune-no-such-tool")
+            program("rex-tui-no-such-tool"),
+            Path::new("rex-tui-no-such-tool")
         );
         assert!(bundled("sh").is_none());
         for name in ["tailscale", "rex"] {

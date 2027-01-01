@@ -1,4 +1,4 @@
-//! Live probe for scripts/tailnet-dial-private.py (#432): runs this client's own
+//! Live probe for tailnet dialing (#432): runs this client's own
 //! `/api/tailnet/dial` request, answer classification and fallback against a private,
 //! disposable Rex server. It never enables Tailscale and refuses any socket outside the
 //! script's private `rex-tailnet-dial-*` folder.
@@ -6,7 +6,7 @@
 //! Usage: `tailnet_dial_probe <unix endpoint> <status|unsaved|saved|old-protocol|fallback>`.
 //! Prints one JSON line.
 use anyhow::{Context, Result, bail, ensure};
-use rex_rune::transport::{
+use rex_tui::transport::{
     self, RelayBoard, TailnetRelay, TailnetTarget,
     tailnet::{self, DialError},
 };
@@ -23,7 +23,7 @@ fn private_socket(raw: &str) -> Result<(String, PathBuf)> {
         .context("private socket must exist")?;
     let endpoint = format!("unix://{}", path.display());
     ensure!(
-        endpoint != rex_rune::platform::local::default_socket_endpoint()
+        endpoint != rex_tui::platform::local::default_socket_endpoint()
             && endpoint != transport::local_endpoint()
             && path.file_name().is_some_and(|n| n == "rex.sock")
             && path

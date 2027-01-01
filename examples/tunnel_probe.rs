@@ -6,7 +6,7 @@
 #[cfg(unix)]
 use anyhow::{Context, Result, bail, ensure};
 #[cfg(unix)]
-use rex_rune::{
+use rex_tui::{
     connection::{
         HostCommand, HostConnection, HostModel,
         tunnels::{TunnelEndpoint, TunnelRequest, TunnelRole},
@@ -175,7 +175,7 @@ async fn main() -> Result<()> {
             && m.tunnels.iter().any(|v| {
                 v.block_id == block
                     && v.managed
-                    && v.state == rex_rune::connection::tunnels::TunnelState::Active
+                    && v.state == rex_tui::connection::tunnels::TunnelState::Active
             })
     })
     .await;

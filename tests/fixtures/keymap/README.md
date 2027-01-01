@@ -5,18 +5,10 @@ Captured through `src/bin/probe.rs` from Rex
 unmodified `client.keymap` result, including the throwaway config path and
 process ID. No daily socket or tailnet host was used.
 
-Reproduce from the repository root:
-
-```sh
-cargo build --locked --no-default-features --bin rex-probe
-python3 scripts/keymap-fixture.py
-cargo test --locked --test keymap_fixture
-```
-
-The script explicitly sets `REX_SERVER`, starts a foreground server with a
-private Unix socket, config and state directory, disables restore, captures
-the reply, and terminates only that process. Each run changes the config
-path and instance ID; the config hash and keymap contents should be stable.
+The fixture was captured against a private foreground Rex server with its own
+Unix socket, config and state directory and restore disabled. Each capture
+changes the config path and instance ID; the config hash and keymap contents
+stay stable.
 
 ## Observations used by Phase 6
 
