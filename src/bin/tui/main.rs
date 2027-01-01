@@ -31,6 +31,7 @@ use rex_rune::{
 };
 use serde_json::json;
 use std::{
+    collections::HashSet,
     io::{self, Stdout},
     time::{Duration, Instant},
 };
@@ -41,7 +42,7 @@ use crate::{
         sync_terminal_chrome,
     },
     notifications::process_notifications,
-    render::{build_sidebar_rows, render},
+    render::{build_sidebar_rows, keep_sidebar_selection, render},
     snapshot::{capture_snapshot, compute_layout, sync_pane_sizes},
     state::{
         Args, CliCommand, ToastLevel, TuiConfig, TuiState, build_base_hosts, parse_prefix_spec,
@@ -277,6 +278,7 @@ fn run_loop(
             state.settings_modal = None;
             state.help_open = false;
             state.prev_tab_indicators.clear();
+            state.prefetched_views.clear();
             let msg = format!("Switched to {}", target.label);
             state.push_toast("Host Switched", msg.clone(), ToastLevel::Info);
             state.copy_notice = Some(msg);
@@ -298,26 +300,32 @@ fn run_loop(
             state.settings.generated_titles,
             state.session_picker.is_some(),
         );
+        let desired_prefetch: HashSet<String> = if layout.sidebar.is_some() {
+            snap.sessions.iter().map(|s| s.id.clone()).collect()
+        } else {
+            HashSet::new()
+        };
+        if desired_prefetch != state.prefetched_views {
+            let _ = host
+                .commands
+                .send(HostCommand::PrefetchViews(desired_prefetch.clone()));
+            state.prefetched_views = desired_prefetch;
+        }
+        let previous_sidebar_selection = state
+            .sidebar_list
+            .selected()
+            .and_then(|idx| state.last_sidebar_rows.get(idx))
+            .map(|row| row.action.key());
         state.last_sidebar_rect = layout.sidebar;
         state.last_sidebar_rows = if layout.sidebar.is_some() {
             build_sidebar_rows(&snap, state)
         } else {
             Vec::new()
         };
-        if state.last_sidebar_rows.is_empty() {
-            state.sidebar_list.select(None);
-        } else if state
-            .sidebar_list
-            .selected()
-            .is_none_or(|i| i >= state.last_sidebar_rows.len())
-        {
-            let active_idx = state
-                .last_sidebar_rows
-                .iter()
-                .position(|r| r.active)
-                .unwrap_or(0);
-            state.sidebar_list.select(Some(active_idx));
-        }
+        state.sidebar_list.select(keep_sidebar_selection(
+            &state.last_sidebar_rows,
+            previous_sidebar_selection.as_ref(),
+        ));
 
         if let Some((session, block, revision, generation)) = state.pending_selection_copy.clone() {
             if snap.session_id.as_deref() != Some(session.as_str()) {

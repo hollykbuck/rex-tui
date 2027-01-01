@@ -369,6 +369,26 @@ pub(crate) struct SettingsModalState {
     pub(crate) tab_hits: Vec<(Rect, SettingsSection)>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SidebarRowKey {
+    Host(String),
+    Session(String),
+    Tab { session: String, window: String },
+}
+
+impl SidebarAction {
+    pub(crate) fn key(&self) -> SidebarRowKey {
+        match self {
+            Self::SwitchHost(entry) => SidebarRowKey::Host(entry.endpoint.clone()),
+            Self::SelectSession(session) => SidebarRowKey::Session(session.clone()),
+            Self::SelectTab { session, window } => SidebarRowKey::Tab {
+                session: session.clone(),
+                window: window.clone(),
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum SidebarAction {
     SwitchHost(HostEntry),
@@ -441,6 +461,8 @@ pub(crate) struct TuiState {
     pub(crate) sidebar_list: ListState,
     pub(crate) collapsed_hosts: HashSet<String>,
     pub(crate) collapsed_sessions: HashSet<String>,
+    pub(crate) expanded_sessions: HashSet<String>,
+    pub(crate) prefetched_views: HashSet<String>,
     pub(crate) last_sidebar_rect: Option<Rect>,
     pub(crate) last_sidebar_rows: Vec<SidebarRow>,
     pub(crate) last_tab_hits: Vec<TabHit>,
@@ -496,6 +518,8 @@ impl TuiState {
             sidebar_list: ListState::default(),
             collapsed_hosts: HashSet::new(),
             collapsed_sessions: HashSet::new(),
+            expanded_sessions: HashSet::new(),
+            prefetched_views: HashSet::new(),
             last_sidebar_rect: None,
             last_sidebar_rows: Vec::new(),
             last_tab_hits: Vec::new(),

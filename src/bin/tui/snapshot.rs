@@ -109,6 +109,7 @@ pub(crate) fn pane_banner(window: &rexrs::api::session::Window, block: &str) -> 
 pub(crate) struct SessionSummary {
     pub(crate) id: String,
     pub(crate) label: String,
+    pub(crate) tabs: Vec<TabSummary>,
 }
 
 #[derive(Clone)]
@@ -155,6 +156,35 @@ pub(crate) struct TabSummary {
     pub(crate) indicator: TabIndicator,
     pub(crate) program: Option<String>,
     pub(crate) default_title: bool,
+}
+
+fn session_tabs(model: &HostModel, session_id: &str, generated_titles: bool) -> Vec<TabSummary> {
+    let active_window_id = model.active_window_id(session_id).map(str::to_owned);
+    model
+        .views
+        .get(session_id)
+        .map(|view| {
+            view.windows
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, w)| {
+                    let id = w.window_id.clone()?;
+                    let label = tab_display_label(model, w, idx, generated_titles);
+                    let active = active_window_id.as_deref() == Some(id.as_str());
+                    let indicator = tab_indicator(w, &model.activity, &model.progress);
+                    let program = tab_program(model, w);
+                    Some(TabSummary {
+                        id,
+                        label,
+                        active,
+                        indicator,
+                        program,
+                        default_title: is_default_tab_label(w),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub(crate) struct ServerSnapshot {
@@ -234,6 +264,7 @@ pub(crate) fn capture_snapshot(
             } else {
                 s.label.clone()
             },
+            tabs: session_tabs(&model, &s.session_id, generated_titles),
         })
         .collect();
 
@@ -279,28 +310,7 @@ pub(crate) fn capture_snapshot(
 
     let tabs = session_id
         .as_deref()
-        .and_then(|sid| model.views.get(sid))
-        .map(|view| {
-            view.windows
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, w)| {
-                    let id = w.window_id.clone()?;
-                    let label = tab_display_label(&model, w, idx, generated_titles);
-                    let active = active_window_id.as_deref() == Some(id.as_str());
-                    let indicator = tab_indicator(w, &model.activity, &model.progress);
-                    let program = tab_program(&model, w);
-                    Some(TabSummary {
-                        id,
-                        label,
-                        active,
-                        indicator,
-                        program,
-                        default_title: is_default_tab_label(w),
-                    })
-                })
-                .collect()
-        })
+        .map(|sid| session_tabs(&model, sid, generated_titles))
         .unwrap_or_default();
 
     let mut panes = Vec::new();

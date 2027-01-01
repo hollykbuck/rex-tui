@@ -20,7 +20,7 @@ use crate::{
     },
     notifications::render_toasts,
     snapshot::{LayoutAreas, PaneBanner, Snapshot, TabIndicator},
-    state::{SidebarAction, SidebarRow, TabHit, TuiState},
+    state::{SidebarAction, SidebarRow, SidebarRowKey, TabHit, TuiState},
     theme::rgb_color,
     ui::{centered_rect, format_status_endpoint},
 };
@@ -47,28 +47,26 @@ fn is_shell_program(prog: &str) -> bool {
     )
 }
 
+fn agent_emoji(prog: &str) -> Option<&'static str> {
+    match prog.to_ascii_lowercase().as_str() {
+        "agy" | "antigravity" => Some("🛸"),
+        "claude" | "claude-code" => Some("✳️"),
+        "codex" => Some("🌀"),
+        "opencode" => Some("💻"),
+        "pi" | "pi-coding-agent" => Some("🥧"),
+        "omp" => Some("⚡"),
+        "cursor" | "cursor-agent" => Some("🖱️"),
+        "copilot" | "gh-copilot" => Some("🐙"),
+        "kiro" | "kiro-cli" => Some("👻"),
+        "gemini" => Some("♊"),
+        "aider" => Some("🔧"),
+        "goose" => Some("🪿"),
+        _ => None,
+    }
+}
+
 fn is_agent_program(prog: &str) -> bool {
-    matches!(
-        prog.to_ascii_lowercase().as_str(),
-        "agy"
-            | "antigravity"
-            | "claude"
-            | "claude-code"
-            | "codex"
-            | "opencode"
-            | "pi"
-            | "pi-coding-agent"
-            | "omp"
-            | "cursor"
-            | "cursor-agent"
-            | "copilot"
-            | "gh-copilot"
-            | "kiro"
-            | "kiro-cli"
-            | "gemini"
-            | "aider"
-            | "goose"
-    )
+    agent_emoji(prog).is_some()
 }
 
 pub(crate) fn format_tab_program_tag(
@@ -88,6 +86,9 @@ pub(crate) fn format_tab_program_tag(
         && rest.trim().eq_ignore_ascii_case(prog)
     {
         return None;
+    }
+    if let Some(emoji) = agent_emoji(prog) {
+        return Some(emoji.to_owned());
     }
     Some(format!("[{prog}]"))
 }
@@ -445,7 +446,7 @@ fn render_tab_bar(f: &mut ratatui::Frame<'_>, snap: &Snapshot, state: &mut TuiSt
         let tab_label = crate::ui::truncate_display_width(&tab.label, 24);
         let prog_tag = format_tab_program_tag(&tab_label, tab.program.as_deref(), false);
         let pill_text = if let Some(tag) = &prog_tag {
-            format!(" {}:{} {}{} ", i + 1, tab_label, tag, suffix)
+            format!(" {tag} {}:{}{} ", i + 1, tab_label, suffix)
         } else {
             format!(" {}:{}{} ", i + 1, tab_label, suffix)
         };
@@ -620,6 +621,20 @@ fn render_status_bar(
     f.render_widget(bar, area);
 }
 
+pub(crate) fn keep_sidebar_selection(
+    rows: &[SidebarRow],
+    previous: Option<&SidebarRowKey>,
+) -> Option<usize> {
+    if rows.is_empty() {
+        return None;
+    }
+    let index = previous
+        .and_then(|key| rows.iter().position(|row| row.action.key() == *key))
+        .or_else(|| rows.iter().position(|row| row.active))
+        .unwrap_or(0);
+    Some(index)
+}
+
 pub(crate) fn build_sidebar_rows(snap: &Snapshot, state: &TuiState) -> Vec<SidebarRow> {
     let mut rows = Vec::new();
     let hosts = state.merged_hosts(&snap.shared_hosts);
@@ -642,7 +657,11 @@ pub(crate) fn build_sidebar_rows(snap: &Snapshot, state: &TuiState) -> Vec<Sideb
         if host_expanded {
             for sess in &snap.sessions {
                 let is_active_sess = snap.session_id.as_deref() == Some(sess.id.as_str());
-                let sess_expanded = is_active_sess && !state.collapsed_sessions.contains(&sess.id);
+                let sess_expanded = if is_active_sess {
+                    !state.collapsed_sessions.contains(&sess.id)
+                } else {
+                    state.expanded_sessions.contains(&sess.id)
+                };
                 let sess_prefix = if sess_expanded { "▾" } else { "▸" };
                 rows.push(SidebarRow {
                     label: format!("  {sess_prefix} {}", sess.label),
@@ -654,7 +673,7 @@ pub(crate) fn build_sidebar_rows(snap: &Snapshot, state: &TuiState) -> Vec<Sideb
                 });
 
                 if sess_expanded {
-                    for (idx, tab) in snap.tabs.iter().enumerate() {
+                    for (idx, tab) in sess.tabs.iter().enumerate() {
                         rows.push(SidebarRow {
                             label: format!("    {}:{}", idx + 1, tab.label),
                             indicator: tab.indicator,
@@ -693,17 +712,23 @@ fn render_sidebar(f: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect) 
             } else {
                 Style::default().fg(theme.ink)
             };
-            let mut spans = vec![Span::styled(row.label.as_str(), style)];
+            let mut spans = Vec::new();
             if let Some(tag) = format_tab_program_tag(&row.label, row.program.as_deref(), true) {
                 let tag_color = if row.program.as_deref().is_some_and(is_agent_program) {
                     theme.live
                 } else {
                     theme.muted
                 };
+                let leading_ws = row.label.len() - row.label.trim_start().len();
+                let (indent, label) = row.label.split_at(leading_ws);
+                spans.push(Span::styled(indent, style));
                 spans.push(Span::styled(
-                    format!(" {tag}"),
+                    format!("{tag} "),
                     Style::default().fg(tag_color),
                 ));
+                spans.push(Span::styled(label, style));
+            } else {
+                spans.push(Span::styled(row.label.as_str(), style));
             }
             if !suffix.is_empty() {
                 spans.push(Span::styled(suffix, style));
@@ -762,15 +787,25 @@ pub(crate) fn set_sidebar_collapsed(
             true
         }
         SidebarAction::SelectSession(session_id) => {
-            if snap.session_id.as_deref() != Some(session_id.as_str()) {
-                return false;
-            }
-            let currently_collapsed = state.collapsed_sessions.contains(&session_id);
+            let is_active = snap.session_id.as_deref() == Some(session_id.as_str());
+            let currently_collapsed = if is_active {
+                state.collapsed_sessions.contains(&session_id)
+            } else {
+                !state.expanded_sessions.contains(&session_id)
+            };
             let target = collapse.unwrap_or(!currently_collapsed);
-            if target {
-                state.collapsed_sessions.insert(session_id);
+            if is_active {
+                if target {
+                    state.expanded_sessions.remove(&session_id);
+                    state.collapsed_sessions.insert(session_id);
+                } else {
+                    state.collapsed_sessions.remove(&session_id);
+                }
+            } else if target {
+                state.expanded_sessions.remove(&session_id);
             } else {
                 state.collapsed_sessions.remove(&session_id);
+                state.expanded_sessions.insert(session_id);
             }
             true
         }
@@ -802,6 +837,7 @@ pub(crate) fn activate_sidebar_row(
                 set_sidebar_collapsed(snap, state, idx, None);
             } else {
                 state.collapsed_sessions.remove(&session_id);
+                state.expanded_sessions.remove(&session_id);
                 let _ = host.commands.send(HostCommand::Select(session_id.clone()));
                 state
                     .settings
@@ -811,12 +847,32 @@ pub(crate) fn activate_sidebar_row(
             }
         }
         SidebarAction::SelectTab { session, window } => {
-            let _ = host.commands.send(HostCommand::Request {
-                method: "session.focus_window".into(),
-                payload: json!({"session_id": session, "window_id": window}),
-            });
+            switch_to_tab(host, snap, state, &session, &window);
         }
     }
+}
+
+pub(crate) fn switch_to_tab(
+    host: &HostConnection,
+    snap: &Snapshot,
+    state: &mut TuiState,
+    session: &str,
+    window: &str,
+) {
+    if snap.session_id.as_deref() != Some(session) {
+        state.collapsed_sessions.remove(session);
+        state.expanded_sessions.remove(session);
+        let _ = host.commands.send(HostCommand::Select(session.to_owned()));
+        state.settings.sessions.insert(
+            canonical_endpoint(&state.current_endpoint),
+            session.to_owned(),
+        );
+        state.save_settings();
+    }
+    let _ = host.commands.send(HostCommand::Request {
+        method: "session.focus_window".into(),
+        payload: json!({"session_id": session, "window_id": window}),
+    });
 }
 
 fn big_digit_lines(digit: usize) -> Option<[&'static str; 5]> {
@@ -897,15 +953,50 @@ fn render_display_panes(
 #[cfg(test)]
 mod tests {
     use super::{
-        cell_style, format_tab_program_tag, is_agent_program, render_pane_banner,
-        render_pane_message,
+        activate_sidebar_row, build_sidebar_rows, cell_style, format_tab_program_tag,
+        is_agent_program, keep_sidebar_selection, render_pane_banner, render_pane_message,
+        set_sidebar_collapsed,
     };
     use crate::{
-        snapshot::PaneBanner,
+        snapshot::{PaneBanner, capture_snapshot},
+        state::{HostEntry, PrefixKey, SidebarAction, TuiConfig, TuiState},
         theme::{TuiTheme, rgb_color},
     };
-    use ratatui::{Terminal, backend::TestBackend};
-    use rex_rune::{chrome_theme::ChromeTheme, terminal::Cell};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::{Terminal, backend::TestBackend, layout::Rect};
+    use rex_rune::{
+        chrome_theme::ChromeTheme,
+        connection::{HostCommand, HostConnection, HostModel},
+        settings::Settings,
+        terminal::Cell,
+    };
+    use rexrs::api::session::{Session, ViewResponse, Window};
+    use std::{
+        path::PathBuf,
+        sync::{Arc, Mutex},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    struct TempSettings(PathBuf);
+
+    impl TempSettings {
+        fn new() -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            Self(std::env::temp_dir().join(format!(
+                "rex-tui-sidebar-test-{}-{nanos}.json",
+                std::process::id()
+            )))
+        }
+    }
+
+    impl Drop for TempSettings {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
 
     fn screen_text(terminal: &Terminal<TestBackend>) -> String {
         terminal
@@ -915,6 +1006,212 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect()
+    }
+
+    #[test]
+    fn inactive_sidebar_sessions_expand_without_switching() {
+        let (commands, receiver) = flume::unbounded();
+        let (_wake_tx, wake) = flume::bounded(1);
+        let mut model = HostModel {
+            selected: Some("s1".into()),
+            sessions: vec![
+                Session {
+                    session_id: "s1".into(),
+                    label: "one".into(),
+                },
+                Session {
+                    session_id: "s2".into(),
+                    label: "two".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        model.views.insert(
+            "s1".into(),
+            ViewResponse {
+                session_id: Some("s1".into()),
+                active_window_id: Some("w1".into()),
+                windows: vec![
+                    Window {
+                        window_id: Some("w1".into()),
+                        label: Some("alpha".into()),
+                        ..Default::default()
+                    },
+                    Window {
+                        window_id: Some("w2".into()),
+                        label: Some("beta".into()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        model.views.insert(
+            "s2".into(),
+            ViewResponse {
+                session_id: Some("s2".into()),
+                active_window_id: Some("w4".into()),
+                windows: vec![
+                    Window {
+                        window_id: Some("w3".into()),
+                        label: Some("gamma".into()),
+                        ..Default::default()
+                    },
+                    Window {
+                        window_id: Some("w4".into()),
+                        label: Some("delta".into()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        let host = HostConnection {
+            model: Arc::new(Mutex::new(model)),
+            commands,
+            wake,
+        };
+        let settings_path = TempSettings::new();
+        let mut state = TuiState::new(
+            PrefixKey::default(),
+            TuiConfig::default(),
+            Settings::default(),
+            settings_path.0.clone(),
+            vec![HostEntry {
+                label: "test-host".into(),
+                endpoint: "test-endpoint".into(),
+                source: "test",
+            }],
+            "test-endpoint".into(),
+            "test-host".into(),
+        );
+        let snap = capture_snapshot(&host, Rect::new(0, 0, 80, 24), false, false);
+        assert_eq!(snap.sessions[0].tabs.len(), 2);
+        assert_eq!(snap.sessions[1].tabs.len(), 2);
+        assert!(!snap.sessions[1].tabs[0].active);
+        assert!(snap.sessions[1].tabs[1].active);
+
+        let rows = build_sidebar_rows(&snap, &state);
+        let s2_idx = rows
+            .iter()
+            .position(|row| matches!(&row.action, SidebarAction::SelectSession(id) if id == "s2"))
+            .expect("session s2 row");
+        assert_eq!(rows[s2_idx].label, "  ▸ two");
+        assert!(
+            rows.iter().all(|row| !row.label.contains("gamma")),
+            "inactive sessions start collapsed"
+        );
+        state.last_sidebar_rows = rows;
+        state.sidebar_focused = true;
+        state.sidebar_list.select(Some(s2_idx));
+        crate::input::handle_key(
+            &host,
+            &snap,
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(HostCommand::Select(id)) if id == "s2"
+        ));
+        state.sidebar_focused = false;
+        state.last_sidebar_rows = build_sidebar_rows(&snap, &state);
+
+        assert!(set_sidebar_collapsed(&snap, &mut state, s2_idx, None));
+        let rows = build_sidebar_rows(&snap, &state);
+        assert_eq!(rows[s2_idx].label, "  ▾ two");
+        assert!(
+            rows.iter().any(|row| row.label.contains("gamma")),
+            "expanded inactive session lists its tabs"
+        );
+        assert!(rows.iter().any(|row| row.label.contains("delta")));
+        assert!(
+            receiver.try_recv().is_err(),
+            "expanding must not select or switch sessions"
+        );
+        state.last_sidebar_rows = rows;
+
+        assert!(set_sidebar_collapsed(&snap, &mut state, s2_idx, None));
+        let rows = build_sidebar_rows(&snap, &state);
+        assert_eq!(rows[s2_idx].label, "  ▸ two");
+        assert!(rows.iter().all(|row| !row.label.contains("gamma")));
+        assert!(receiver.try_recv().is_err());
+        state.last_sidebar_rows = rows;
+
+        assert!(set_sidebar_collapsed(&snap, &mut state, s2_idx, None));
+        let rows = build_sidebar_rows(&snap, &state);
+        let tab_idx = rows
+            .iter()
+            .position(|row| {
+                matches!(
+                    &row.action,
+                    SidebarAction::SelectTab { session, window }
+                        if session == "s2" && window == "w4"
+                )
+            })
+            .expect("inactive session tab row");
+        state.last_sidebar_rows = rows;
+        state.sidebar_list.select(Some(tab_idx));
+
+        activate_sidebar_row(&host, &snap, &mut state, tab_idx);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(HostCommand::Select(id)) if id == "s2"
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(HostCommand::Request { method, payload })
+                if method == "session.focus_window"
+                    && payload["session_id"] == "s2"
+                    && payload["window_id"] == "w4"
+        ));
+        assert!(
+            !state.expanded_sessions.contains("s2"),
+            "switching to the tab makes its session active"
+        );
+
+        host.model.lock().unwrap().selected = Some("s2".into());
+        let switched_snap = capture_snapshot(&host, Rect::new(0, 0, 80, 24), false, false);
+        let switched_rows = build_sidebar_rows(&switched_snap, &state);
+        let tab_activity: Vec<bool> = switched_rows
+            .iter()
+            .filter(|row| {
+                matches!(
+                    &row.action,
+                    SidebarAction::SelectTab { session, .. } if session == "s2"
+                )
+            })
+            .map(|row| row.active)
+            .collect();
+        assert_eq!(tab_activity, vec![false, true]);
+        let previous = state
+            .last_sidebar_rows
+            .get(state.sidebar_list.selected().unwrap())
+            .map(|row| row.action.key());
+        let next = keep_sidebar_selection(&switched_rows, previous.as_ref());
+        let selected = switched_rows[next.expect("selection")].action.key();
+        assert_eq!(
+            selected,
+            SidebarAction::SelectTab {
+                session: "s2".into(),
+                window: "w4".into(),
+            }
+            .key()
+        );
+
+        // Switching from the session row keeps that row selected instead of leaving
+        // the old row index on the first window of the newly active session.
+        let session_key = SidebarAction::SelectSession("s2".into()).key();
+        let next = keep_sidebar_selection(&switched_rows, Some(&session_key))
+            .expect("session row selection");
+        assert_eq!(switched_rows[next].action.key(), session_key);
+        assert!(
+            matches!(
+                &switched_rows[next].action,
+                SidebarAction::SelectSession(id) if id == "s2"
+            ),
+            "selection must not jump to the first tab"
+        );
     }
 
     #[test]
@@ -1016,15 +1313,42 @@ mod tests {
     }
 
     #[test]
-    fn tab_program_tag_hides_shells_in_tabbar_and_dedups_matching_labels() {
-        assert_eq!(
-            format_tab_program_tag("~/repo", Some("agy"), false).as_deref(),
-            Some("[agy]")
-        );
+    fn tab_program_tag_uses_agent_emojis_and_text_for_other_programs() {
+        for (program, emoji) in [
+            ("agy", "🛸"),
+            ("antigravity", "🛸"),
+            ("claude", "✳️"),
+            ("claude-code", "✳️"),
+            ("codex", "🌀"),
+            ("opencode", "💻"),
+            ("pi", "🥧"),
+            ("pi-coding-agent", "🥧"),
+            ("omp", "⚡"),
+            ("cursor", "🖱️"),
+            ("cursor-agent", "🖱️"),
+            ("copilot", "🐙"),
+            ("gh-copilot", "🐙"),
+            ("kiro", "👻"),
+            ("kiro-cli", "👻"),
+            ("gemini", "♊"),
+            ("aider", "🔧"),
+            ("goose", "🪿"),
+        ] {
+            assert_eq!(
+                format_tab_program_tag("~/repo", Some(program), false).as_deref(),
+                Some(emoji),
+                "{program}"
+            );
+            assert!(is_agent_program(program), "{program}");
+        }
         assert_eq!(format_tab_program_tag("~/repo", Some("pwsh"), false), None);
         assert_eq!(
             format_tab_program_tag("    1:~/repo", Some("pwsh"), true).as_deref(),
             Some("[pwsh]")
+        );
+        assert_eq!(
+            format_tab_program_tag("~/repo", Some("nvim"), false).as_deref(),
+            Some("[nvim]")
         );
         assert_eq!(format_tab_program_tag("agy", Some("agy"), false), None);
         assert_eq!(format_tab_program_tag("    1:agy", Some("agy"), true), None);

@@ -10,12 +10,11 @@ use rex_rune::{
     hosts::canonical_endpoint,
     settings::terminal::CursorStyle as RexCursorStyle,
 };
-use serde_json::json;
 use std::collections::HashSet;
 
 use crate::{
     input::{new_tab, new_tab_in_session},
-    render::{format_tab_program_tag, render_vt_frame, tab_indicator_suffix},
+    render::{format_tab_program_tag, render_vt_frame, switch_to_tab, tab_indicator_suffix},
     snapshot::{PickerPaneEntry, Snapshot, normalized_to_rect},
     state::{
         CloseConfirm, HostSwitcherState, ServerPanelState, SettingId, SettingsModalState,
@@ -104,7 +103,7 @@ pub(crate) fn tree_picker_rows(snap: &Snapshot, expanded: &HashSet<String>) -> V
                 let tmark = if tab.active { "*" } else { " " };
                 let suffix = tab_indicator_suffix(tab.indicator);
                 let tag = format_tab_program_tag(&tab.label, tab.program.as_deref(), true)
-                    .map(|t| format!(" {t}"))
+                    .map(|t| format!("{t} "))
                     .unwrap_or_default();
                 let multi_pane = tab.panes.len() > 1;
                 let tab_key = picker_tab_fold_key(&sess.id, &tab.id);
@@ -123,10 +122,9 @@ pub(crate) fn tree_picker_rows(snap: &Snapshot, expanded: &HashSet<String>) -> V
                 };
                 rows.push(TreePickerRow {
                     display: format!(
-                        "   {tarrow}{tmark} {}:{}{}{}{}",
+                        "   {tarrow}{tmark} {tag}{}:{}{}{}",
                         idx + 1,
                         tab.label,
-                        tag,
                         pane_count,
                         suffix
                     ),
@@ -682,10 +680,7 @@ pub(crate) fn execute_tab_menu_action(
     if let Some(window) = menu.window.clone() {
         match idx {
             0 => {
-                let _ = host.commands.send(HostCommand::Request {
-                    method: "session.focus_window".into(),
-                    payload: json!({"session_id": menu.session, "window_id": window}),
-                });
+                switch_to_tab(host, snap, state, &menu.session, &window);
             }
             1 => {
                 let label = if menu.default_title {
