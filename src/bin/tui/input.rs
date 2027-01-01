@@ -1697,6 +1697,12 @@ fn update_pointer_drag(
     }
 }
 
+fn sidebar_arrow_column(label: &str, sidebar: Rect) -> Option<u16> {
+    let leading = label.chars().take_while(|c| *c == ' ').count();
+    let arrow = label.chars().nth(leading)?;
+    matches!(arrow, '▸' | '▾').then_some(sidebar.x + 1 + leading as u16)
+}
+
 const TAB_DRAG_SLOP: u16 = 2;
 
 fn finish_tab_drag(
@@ -1878,14 +1884,15 @@ pub(crate) fn handle_mouse(
                 let idx = state.sidebar_list.offset() + rel_row;
                 if idx < state.last_sidebar_rows.len() {
                     state.sidebar_list.select(Some(idx));
+                    let on_session_arrow = state.last_sidebar_rows.get(idx).is_some_and(|row| {
+                        matches!(row.action, SidebarAction::SelectSession(_))
+                            && sidebar_arrow_column(&row.label, sb) == Some(mouse.column)
+                    });
                     if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right)) {
                         if let Some(row) = state.last_sidebar_rows.get(idx).cloned() {
                             match row.action {
                                 SidebarAction::SelectTab { session, window } => {
-                                    let label = row.label.trim().split_once(':').map_or_else(
-                                        || row.label.trim().to_string(),
-                                        |(_, r)| r.to_string(),
-                                    );
+                                    let label = row.label.trim().to_string();
                                     open_tab_menu(
                                         state,
                                         session,
@@ -1916,6 +1923,8 @@ pub(crate) fn handle_mouse(
                                 SidebarAction::SwitchHost(_) => {}
                             }
                         }
+                    } else if on_session_arrow {
+                        set_sidebar_collapsed(snap, state, idx, None);
                     } else {
                         activate_sidebar_row(host, snap, state, idx);
                     }

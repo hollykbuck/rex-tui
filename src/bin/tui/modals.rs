@@ -99,10 +99,10 @@ pub(crate) fn tree_picker_rows(snap: &Snapshot, expanded: &HashSet<String>) -> V
             parent_key: None,
         });
         if is_exp {
-            for (idx, tab) in sess.tabs.iter().enumerate() {
+            for tab in &sess.tabs {
                 let tmark = if tab.active { "*" } else { " " };
                 let suffix = tab_indicator_suffix(tab.indicator);
-                let tag = format_tab_program_tag(&tab.label, tab.program.as_deref(), true)
+                let tag = format_tab_program_tag(&tab.label, tab.program.as_deref(), false)
                     .map(|t| format!("{t} "))
                     .unwrap_or_default();
                 let multi_pane = tab.panes.len() > 1;
@@ -122,13 +122,10 @@ pub(crate) fn tree_picker_rows(snap: &Snapshot, expanded: &HashSet<String>) -> V
                 };
                 rows.push(TreePickerRow {
                     display: format!(
-                        "   {tarrow}{tmark} {tag}{}:{}{}{}",
-                        idx + 1,
-                        tab.label,
-                        pane_count,
-                        suffix
+                        "   {tarrow}{tmark} {tag}{}{}{}",
+                        tab.label, pane_count, suffix
                     ),
-                    preview_title: format!("{} / {}:{}", sess.label, idx + 1, tab.label),
+                    preview_title: format!("{} / {}", sess.label, tab.label),
                     active: sess.active && tab.active,
                     preview_panes: tab.panes.clone(),
                     target: TreePickerTarget::Tab {
@@ -152,10 +149,8 @@ pub(crate) fn tree_picker_rows(snap: &Snapshot, expanded: &HashSet<String>) -> V
                         rows.push(TreePickerRow {
                             display: format!("      {pmark} ({pidx}) {prog}{dims}"),
                             preview_title: format!(
-                                "{} / {}:{} / ({pidx}) {prog}",
-                                sess.label,
-                                idx + 1,
-                                tab.label
+                                "{} / {} / ({pidx}) {prog}",
+                                sess.label, tab.label
                             ),
                             active: sess.active && tab.active && pane.focused,
                             preview_panes: vec![single],

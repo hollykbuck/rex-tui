@@ -82,11 +82,6 @@ pub(crate) fn format_tab_program_tag(
     if label_trim.eq_ignore_ascii_case(prog) {
         return None;
     }
-    if let Some((_, rest)) = label_trim.split_once(':')
-        && rest.trim().eq_ignore_ascii_case(prog)
-    {
-        return None;
-    }
     if let Some(emoji) = agent_emoji(prog) {
         return Some(emoji.to_owned());
     }
@@ -481,7 +476,7 @@ fn render_tab_bar(f: &mut ratatui::Frame<'_>, snap: &Snapshot, state: &mut TuiSt
     let show_in_tabs = state.settings.notifications.show_in_tabs;
     let show_working = state.settings.notifications.show_working_in_tabs;
     let mut spans: Vec<Span<'_>> = Vec::new();
-    for (i, tab) in snap.tabs.iter().enumerate() {
+    for tab in &snap.tabs {
         let style = if tab.active {
             Style::default()
                 .fg(state.theme.on_accent)
@@ -502,9 +497,9 @@ fn render_tab_bar(f: &mut ratatui::Frame<'_>, snap: &Snapshot, state: &mut TuiSt
         let tab_label = crate::ui::truncate_display_width(&tab.label, 24);
         let prog_tag = format_tab_program_tag(&tab_label, tab.program.as_deref(), false);
         let pill_text = if let Some(tag) = &prog_tag {
-            format!(" {tag} {}:{}{} ", i + 1, tab_label, suffix)
+            format!(" {tag} {tab_label}{suffix} ")
         } else {
-            format!(" {}:{}{} ", i + 1, tab_label, suffix)
+            format!(" {tab_label}{suffix} ")
         };
         let pill = Span::styled(pill_text, style);
         let pill_x = area.x + spans.iter().map(|s| s.width()).sum::<usize>() as u16;
@@ -755,9 +750,9 @@ pub(crate) fn build_sidebar_rows(snap: &Snapshot, state: &TuiState) -> Vec<Sideb
                 });
 
                 if sess_expanded {
-                    for (idx, tab) in sess.tabs.iter().enumerate() {
+                    for tab in &sess.tabs {
                         rows.push(SidebarRow {
-                            label: format!("    {}:{}", idx + 1, tab.label),
+                            label: format!("    {}", tab.label),
                             indicator: tab.indicator,
                             program: tab.program.clone(),
                             active: tab.active,
@@ -795,7 +790,7 @@ fn render_sidebar(f: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect) 
                 Style::default().fg(theme.ink)
             };
             let mut spans = Vec::new();
-            if let Some(tag) = format_tab_program_tag(&row.label, row.program.as_deref(), true) {
+            if let Some(tag) = format_tab_program_tag(&row.label, row.program.as_deref(), false) {
                 let tag_color = if row.program.as_deref().is_some_and(is_agent_program) {
                     theme.live
                 } else {
@@ -824,6 +819,9 @@ fn render_sidebar(f: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect) 
     } else {
         " Explorer "
     };
+    // The title must stay readable on every palette, including light themes where
+    // `border_subtle` is close to the sidebar fill.
+    let title_style = Style::default().fg(theme.ink).add_modifier(Modifier::BOLD);
     let highlight = if state.sidebar_focused {
         Style::default()
             .fg(theme.on_accent)
@@ -836,6 +834,7 @@ fn render_sidebar(f: &mut ratatui::Frame<'_>, state: &mut TuiState, area: Rect) 
         .block(
             Block::default()
                 .title(title)
+                .title_style(title_style)
                 .borders(Borders::ALL)
                 .border_style(border_style)
                 .style(Style::default().bg(theme.sidebar).fg(theme.ink)),
@@ -1037,7 +1036,7 @@ mod tests {
     use super::{
         activate_sidebar_row, build_sidebar_rows, cell_style, format_tab_program_tag,
         is_agent_program, keep_sidebar_selection, render_pane_banner, render_pane_message,
-        render_tab_bar, set_sidebar_collapsed, tab_drop_target,
+        render_sidebar, render_tab_bar, set_sidebar_collapsed, tab_drop_target,
     };
     use crate::{
         snapshot::{PaneBanner, TabSummary, capture_snapshot},
@@ -1185,9 +1184,37 @@ mod tests {
             rows.iter().all(|row| !row.label.contains("gamma")),
             "inactive sessions start collapsed"
         );
-        state.last_sidebar_rows = rows;
-        state.sidebar_focused = true;
+        assert!(
+            rows.iter().all(|row| !row.label.contains("1:")),
+            "tab labels have no ordinal prefix"
+        );
+        let sidebar = Rect::new(0, 0, 40, 12);
+        state.last_sidebar_rect = Some(sidebar);
         state.sidebar_list.select(Some(s2_idx));
+        state.last_sidebar_rows = rows.clone();
+        crate::input::handle_mouse(
+            &host,
+            &snap,
+            &mut state,
+            mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                3,
+                sidebar.y + 1 + s2_idx as u16,
+            ),
+        );
+        assert!(
+            receiver.try_recv().is_err(),
+            "clicking the session arrow must not switch sessions"
+        );
+        let rows = build_sidebar_rows(&snap, &state);
+        assert_eq!(rows[s2_idx].label, "  ▾ two");
+        state.last_sidebar_rows = rows;
+        assert!(set_sidebar_collapsed(&snap, &mut state, s2_idx, None));
+        let rows = build_sidebar_rows(&snap, &state);
+        assert_eq!(rows[s2_idx].label, "  ▸ two");
+        state.last_sidebar_rows = rows;
+        state.sidebar_list.select(Some(s2_idx));
+        state.sidebar_focused = true;
         crate::input::handle_key(
             &host,
             &snap,
@@ -1414,6 +1441,9 @@ mod tests {
             })
             .unwrap();
         assert_eq!(state.last_tab_hits.len(), 3);
+        let bar_text = screen_text(&terminal);
+        assert!(bar_text.contains("alpha"), "{bar_text:?}");
+        assert!(!bar_text.contains("1:"), "{bar_text:?}");
         let hits = state.last_tab_hits.clone();
         let row = state.last_tab_bar_rect.unwrap().y;
 
@@ -1470,6 +1500,40 @@ mod tests {
                     && payload["session_id"] == "s1"
                     && payload["window_id"] == "w2"
         ));
+    }
+
+    #[test]
+    fn sidebar_title_uses_readable_ink_on_merino_light() {
+        let settings = Settings {
+            chrome_theme: ChromeTheme::from_id("merino-light"),
+            ..Settings::default()
+        };
+        let settings_path = TempSettings::new();
+        let mut state = TuiState::new(
+            PrefixKey::default(),
+            TuiConfig::default(),
+            settings,
+            settings_path.0.clone(),
+            Vec::new(),
+            "test-endpoint".into(),
+            "test-host".into(),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(32, 5)).unwrap();
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                render_sidebar(f, &mut state, area);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let cell = buffer
+            .content
+            .iter()
+            .find(|cell| cell.symbol() == "E")
+            .expect("Explorer title");
+        assert_eq!(cell.fg, state.theme.ink);
+        assert_eq!(cell.bg, state.theme.sidebar);
+        assert_ne!(cell.fg, state.theme.border_subtle);
     }
 
     #[test]
@@ -1601,7 +1665,7 @@ mod tests {
         }
         assert_eq!(format_tab_program_tag("~/repo", Some("pwsh"), false), None);
         assert_eq!(
-            format_tab_program_tag("    1:~/repo", Some("pwsh"), true).as_deref(),
+            format_tab_program_tag("    ~/repo", Some("pwsh"), true).as_deref(),
             Some("[pwsh]")
         );
         assert_eq!(
@@ -1609,7 +1673,7 @@ mod tests {
             Some("[nvim]")
         );
         assert_eq!(format_tab_program_tag("agy", Some("agy"), false), None);
-        assert_eq!(format_tab_program_tag("    1:agy", Some("agy"), true), None);
+        assert_eq!(format_tab_program_tag("    agy", Some("agy"), true), None);
         assert!(is_agent_program("agy"));
         assert!(!is_agent_program("nvim"));
     }
