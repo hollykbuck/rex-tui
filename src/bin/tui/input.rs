@@ -1663,7 +1663,7 @@ fn update_pointer_drag(
                 dragging: false,
                 moved: selection.moved,
             });
-            if selection.moved {
+            if selection.moved && state.settings.terminal.copy_on_selection {
                 state.pending_selection_copy = Some((
                     selection.session,
                     selection.block,
