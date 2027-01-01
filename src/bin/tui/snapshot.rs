@@ -768,6 +768,7 @@ mod tests {
             block_id: block.to_owned(),
             rect,
             focused: true,
+            owner: true,
             frame: None,
             restore_generation: 0,
             copy_ended_epoch: 0,

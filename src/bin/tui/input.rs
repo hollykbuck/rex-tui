@@ -1552,7 +1552,11 @@ fn clear_selection(host: &HostConnection, snap: &Snapshot, state: &mut TuiState)
             pane.block_id == selection.block
                 && snap.session_id.as_deref() == Some(selection.session.as_str())
         })
-        .or_else(|| snap.panes.iter().find(|pane| pane.block_id == selection.block));
+        .or_else(|| {
+            snap.panes
+                .iter()
+                .find(|pane| pane.block_id == selection.block)
+        });
     let Some(pane) = pane else {
         return;
     };
@@ -1592,8 +1596,7 @@ fn update_pointer_drag(
 ) {
     if let Some(drag) = state.mouse_drag.take() {
         let current = snap.panes.iter().find(|pane| {
-            pane.block_id == drag.block
-                && snap.session_id.as_deref() == Some(drag.session.as_str())
+            pane.block_id == drag.block && snap.session_id.as_deref() == Some(drag.session.as_str())
         });
         let (content, cols, rows) = current
             .and_then(|pane| {
