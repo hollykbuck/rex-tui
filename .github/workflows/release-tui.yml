@@ -72,7 +72,7 @@ jobs:
           cp target/release/rex-tui dist/
           tar -C dist -czf rex-tui-linux-x86_64.tar.gz rex-tui
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: rex-tui-linux-x86_64
           path: rex-tui-linux-x86_64.tar.gz
