@@ -15,8 +15,9 @@ use serde_json::json;
 
 use crate::{
     modals::{
-        render_close_confirm, render_help_modal, render_host_switcher, render_server_panel,
-        render_session_picker, render_settings_modal, render_tab_menu, settings_rows,
+        render_close_confirm, render_forward_panel, render_help_modal, render_host_switcher,
+        render_server_panel, render_session_picker, render_settings_modal, render_tab_menu,
+        settings_rows,
     },
     notifications::render_toasts,
     snapshot::{LayoutAreas, PaneBanner, Snapshot, TabIndicator, TabSummary},
@@ -262,6 +263,10 @@ pub(crate) fn render(
             &state.theme,
             full_area,
         );
+    }
+
+    if let Some(panel) = &mut state.forward_panel {
+        render_forward_panel(f, snap, panel, &snap.session_label, &state.theme, full_area);
     }
 
     if let Some(section) = state.settings_modal.as_ref().map(|m| m.section) {
@@ -1632,6 +1637,474 @@ mod tests {
         let style = cell_style(&cell, rgb_color(default_fg), rgb_color(default_bg));
         assert_eq!(style.fg, Some(rgb_color(0x00224466)));
         assert_eq!(style.bg, Some(rgb_color(default_fg)));
+    }
+
+    fn tunnel_view(
+        session: &str,
+        block: &str,
+        role: rex_rune::connection::tunnels::TunnelRole,
+    ) -> rex_rune::connection::tunnels::TunnelView {
+        use rex_rune::connection::tunnels::{TunnelState, TunnelView};
+        TunnelView {
+            session: session.into(),
+            block_id: block.into(),
+            label: format!("fwd {block}"),
+            role,
+            state: TunnelState::Active,
+            owner: Some("client:test".into()),
+            last_owner: None,
+            target: Some("127.0.0.1:9000".into()),
+            address: Some("127.0.0.1:4567".into()),
+            client_address: None,
+            client_target: Some("127.0.0.1:3000".into()),
+            requested_path: None,
+            ssh_agent: false,
+            connections: 0,
+            managed: true,
+            local_address: None,
+            error: None,
+        }
+    }
+
+    fn forward_host() -> (HostConnection, flume::Receiver<HostCommand>) {
+        let (commands, receiver) = flume::unbounded();
+        let (_wake_tx, wake) = flume::bounded(1);
+        let model = HostModel {
+            selected: Some("s1".into()),
+            connected: true,
+            connection_epoch: 7,
+            protocol: rex_rune::connection::ProtocolStats {
+                api_revision: Some(31),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        (
+            HostConnection {
+                model: Arc::new(Mutex::new(model)),
+                commands,
+                wake,
+            },
+            receiver,
+        )
+    }
+
+    fn forward_state(settings_path: &TempSettings) -> TuiState {
+        TuiState::new(
+            PrefixKey::default(),
+            TuiConfig::default(),
+            Settings::default(),
+            settings_path.0.clone(),
+            Vec::new(),
+            "test-endpoint".into(),
+            "test-host".into(),
+        )
+    }
+
+    #[test]
+    fn forward_panel_lists_states_filters_and_keeps_selection_identity() {
+        use rex_rune::connection::tunnels::{TunnelRole, TunnelState};
+        let (host, receiver) = forward_host();
+        {
+            let mut model = host.model.lock().unwrap();
+            let mut local = tunnel_view("s1", "block:1", TunnelRole::Local);
+            local.local_address = Some("127.0.0.1:4000".into());
+            let mut orphan = tunnel_view("s1", "block:2", TunnelRole::Remote);
+            orphan.state = TunnelState::Orphaned;
+            orphan.owner = None;
+            orphan.last_owner = Some("client:gone".into());
+            orphan.managed = false;
+            let other = tunnel_view("s2", "block:3", TunnelRole::Local);
+            model.tunnels = vec![local, orphan, other];
+            model.tunnels_loaded = true;
+        }
+        let settings_path = TempSettings::new();
+        let mut state = forward_state(&settings_path);
+        state.forward_panel = Some(crate::state::ForwardPanelState::new(false));
+        let snap = capture_snapshot(&host, Rect::new(0, 0, 80, 24), false, false);
+        crate::modals::sync_forward_panel(&snap, &mut state);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let theme = state.theme;
+        let panel = state.forward_panel.as_mut().unwrap();
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                crate::modals::render_forward_panel(
+                    f,
+                    &snap,
+                    panel,
+                    &snap.session_label,
+                    &theme,
+                    area,
+                );
+            })
+            .unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("-L"), "{text:?}");
+        assert!(text.contains("active"), "{text:?}");
+        assert!(text.contains("127.0.0.1:4000"), "{text:?}");
+        assert!(text.contains("→"), "{text:?}");
+        assert!(text.contains("-R"), "{text:?}");
+        assert!(text.contains("orphaned"), "{text:?}");
+        assert!(text.contains("no owner"), "{text:?}");
+        assert!(!text.contains("block:3"), "current session only: {text:?}");
+        assert_eq!(
+            state.forward_panel.as_ref().unwrap().list.selected(),
+            Some(0)
+        );
+
+        // Moving down selects the orphaned forward. Closing it sends CloseTunnel and
+        // never a terminal command.
+        crate::input::handle_key(
+            &host,
+            &snap,
+            &mut state,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        );
+        assert_eq!(
+            state.forward_panel.as_ref().unwrap().list.selected(),
+            Some(1)
+        );
+        crate::input::handle_key(
+            &host,
+            &snap,
+            &mut state,
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE),
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(HostCommand::TakeoverTunnel { session, block, .. })
+                if session == "s1" && block == "block:2"
+        ));
+        crate::input::handle_key(
+            &host,
+            &snap,
+            &mut state,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(HostCommand::CloseTunnel { session, block, .. })
+                if session == "s1" && block == "block:2"
+        ));
+        assert!(receiver.try_recv().is_err(), "no PTY input leaked");
+
+        // A refresh that removes an earlier row keeps the selected block selected.
+        {
+            let mut model = host.model.lock().unwrap();
+            model.tunnels.retain(|v| v.block_id != "block:2");
+        }
+        let snap2 = capture_snapshot(&host, Rect::new(0, 0, 80, 24), false, false);
+        crate::modals::sync_forward_panel(&snap2, &mut state);
+        let panel = state.forward_panel.as_ref().unwrap();
+        assert_eq!(panel.list.selected(), Some(0));
+        assert_eq!(panel.last_keys[0], ("s1".to_owned(), "block:1".to_owned()));
+
+        // 'a' shows every session and asks the main loop to watch again.
+        crate::input::handle_key(
+            &host,
+            &snap2,
+            &mut state,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        );
+        let panel = state.forward_panel.as_ref().unwrap();
+        assert!(panel.all_sessions);
+        assert!(panel.watch.is_none());
+        crate::input::handle_key(
+            &host,
+            &snap2,
+            &mut state,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        );
+        assert!(state.forward_panel.is_none());
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(HostCommand::WatchTunnels { session: None, .. })
+        ));
+    }
+
+    #[test]
+    fn forward_form_validates_inline_and_creates_local_and_agent_forwards() {
+        let (host, receiver) = forward_host();
+        let settings_path = TempSettings::new();
+        let mut state = forward_state(&settings_path);
+        let snap = capture_snapshot(&host, Rect::new(0, 0, 80, 24), false, false);
+        // Prefix opens the panel without sending anything to the pane.
+        crate::input::handle_key(
+            &host,
+            &snap,
+            &mut state,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        );
+        crate::input::handle_key(
+            &host,
+            &snap,
+            &mut state,
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+        );
+        assert!(state.forward_panel.is_some());
+        assert!(receiver.try_recv().is_err(), "no PTY input leaked");
+
+        // n opens a Local form. Submitting without a target port shows an inline error.
+        crate::input::handle_key(
+            &host,
+            &snap,
+            &mut state,
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+        );
+        assert!(state.forward_panel.as_ref().unwrap().form.is_some());
+        crate::input::handle_key(
+            &host,
+            &snap,
+            &mut state,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+        );
+        let panel = state.forward_panel.as_ref().unwrap();
+        let form = panel.form.as_ref().expect("form stays open on error");
+        assert!(
+            form.error
+                .as_deref()
+                .is_some_and(|e| e.contains("connect port")),
+            "{:?}",
+            form.error
+        );
+        assert!(receiver.try_recv().is_err());
+
+        // Move to the connect port field, edit it with key events, and submit.
+        for _ in 0..6 {
+            crate::input::handle_key(
+                &host,
+                &snap,
+                &mut state,
+                KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            );
+        }
+        assert_eq!(
+            state
+                .forward_panel
+                .as_ref()
+                .unwrap()
+                .form
+                .as_ref()
+                .unwrap()
+                .current_field(),
+            Some(crate::state::ForwardField::TargetPort)
+        );
+        crate::input::handle_key(
+            &host,
+            &snap,
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert!(
+            state
+                .forward_panel
+                .as_ref()
+                .unwrap()
+                .form
+                .as_ref()
+                .unwrap()
+                .editing
+        );
+        for ch in "8080".chars() {
+            crate::input::handle_key(
+                &host,
+                &snap,
+                &mut state,
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            );
+        }
+        crate::input::handle_key(
+            &host,
+            &snap,
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        crate::input::handle_key(
+            &host,
+            &snap,
+            &mut state,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        );
+        crate::input::handle_key(
+            &host,
+            &snap,
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert!(state.forward_panel.as_ref().unwrap().form.is_none());
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(HostCommand::CreateTunnel { epoch: 7, request: rex_rune::connection::tunnels::TunnelRequest::Local { session, listen, target } })
+                if session == "s1"
+                    && listen == rex_rune::connection::tunnels::TunnelEndpoint::Tcp { host: "127.0.0.1".into(), port: 0 }
+                    && target == rex_rune::connection::tunnels::TunnelEndpoint::Tcp { host: "127.0.0.1".into(), port: 8080 }
+        ));
+        assert!(receiver.try_recv().is_err(), "no PTY input leaked");
+
+        // SSH agent form: missing agent socket is an inline error; a path submits.
+        crate::input::handle_key(
+            &host,
+            &snap,
+            &mut state,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+        );
+        let panel = state.forward_panel.as_mut().unwrap();
+        let form = panel.form.as_mut().unwrap();
+        assert_eq!(
+            form.mode,
+            rex_rune::connection::tunnels::TunnelMode::SshAgent
+        );
+        form.agent_socket.clear();
+        crate::input::handle_key(
+            &host,
+            &snap,
+            &mut state,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+        );
+        assert!(
+            state
+                .forward_panel
+                .as_ref()
+                .unwrap()
+                .form
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("SSH_AUTH_SOCK"))
+        );
+        #[cfg(unix)]
+        {
+            let form = state.forward_panel.as_mut().unwrap().form.as_mut().unwrap();
+            form.agent_socket = "/tmp/agent.sock".into();
+            crate::input::handle_key(
+                &host,
+                &snap,
+                &mut state,
+                KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+            );
+            assert!(state.forward_panel.as_ref().unwrap().form.is_none());
+            assert!(matches!(
+                receiver.try_recv(),
+                Ok(HostCommand::CreateTunnel { request: rex_rune::connection::tunnels::TunnelRequest::SshAgent { session, agent }, .. })
+                    if session == "s1" && agent == "/tmp/agent.sock"
+            ));
+            assert!(receiver.try_recv().is_err(), "no PTY input leaked");
+        }
+        #[cfg(not(unix))]
+        {
+            let form = state.forward_panel.as_mut().unwrap().form.as_mut().unwrap();
+            form.agent_socket = "/tmp/agent.sock".into();
+            crate::input::handle_key(
+                &host,
+                &snap,
+                &mut state,
+                KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+            );
+            let form = state
+                .forward_panel
+                .as_ref()
+                .unwrap()
+                .form
+                .as_ref()
+                .expect("Unix-only ssh-agent forward stays in the form");
+            assert!(
+                form.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("not supported"))
+            );
+            assert!(receiver.try_recv().is_err(), "no PTY input leaked");
+        }
+    }
+
+    #[test]
+    fn forward_panel_handles_unsupported_offline_and_narrow_long_addresses() {
+        use rex_rune::connection::tunnels::TunnelRole;
+        let (host, _receiver) = forward_host();
+        {
+            let mut model = host.model.lock().unwrap();
+            model.protocol.api_revision = Some(13);
+        }
+        let settings_path = TempSettings::new();
+        let mut state = forward_state(&settings_path);
+        state.forward_panel = Some(crate::state::ForwardPanelState::new(false));
+        let snap = capture_snapshot(&host, Rect::new(0, 0, 80, 24), false, false);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let theme = state.theme;
+        let panel = state.forward_panel.as_mut().unwrap();
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                crate::modals::render_forward_panel(
+                    f,
+                    &snap,
+                    panel,
+                    &snap.session_label,
+                    &theme,
+                    area,
+                );
+            })
+            .unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("does not support tunnel blocks"), "{text:?}");
+
+        {
+            let mut model = host.model.lock().unwrap();
+            model.protocol.api_revision = Some(31);
+            model.connected = false;
+            model.tunnels.clear();
+            model.tunnels_loaded = false;
+        }
+        let snap = capture_snapshot(&host, Rect::new(0, 0, 80, 24), false, false);
+        let panel = state.forward_panel.as_mut().unwrap();
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                crate::modals::render_forward_panel(
+                    f,
+                    &snap,
+                    panel,
+                    &snap.session_label,
+                    &theme,
+                    area,
+                );
+            })
+            .unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("Offline"), "{text:?}");
+
+        {
+            let mut model = host.model.lock().unwrap();
+            model.connected = true;
+            let mut local = tunnel_view("s1", "block:9", TunnelRole::Local);
+            local.local_address =
+                Some("/very/long/forward/socket/path/that/keeps/going/and/going.sock".into());
+            local.target =
+                Some("/another/very/long/server/socket/path/that/keeps/going.sock".into());
+            local.connections = 3;
+            model.tunnels = vec![local];
+            model.tunnels_loaded = true;
+        }
+        let snap = capture_snapshot(&host, Rect::new(0, 0, 80, 20), false, false);
+        crate::modals::sync_forward_panel(&snap, &mut state);
+        let panel = state.forward_panel.as_mut().unwrap();
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                crate::modals::render_forward_panel(
+                    f,
+                    &snap,
+                    panel,
+                    &snap.session_label,
+                    &theme,
+                    area,
+                );
+            })
+            .unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("…"), "long addresses truncate: {text:?}");
+        assert!(text.contains("3 conns"), "{text:?}");
     }
 
     #[test]

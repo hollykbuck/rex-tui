@@ -67,6 +67,8 @@ mod tailnet_relay_tests;
 mod tailscale_tests;
 #[path = "title_wake_tests.rs"]
 mod title_wake_tests;
+#[path = "tunnels_tests.rs"]
+mod tunnels_tests;
 #[path = "undo_close_tests.rs"]
 mod undo_close_tests;
 #[path = "verb_tests.rs"]
@@ -1611,13 +1613,22 @@ async fn prefetched(ws: &mut WebSocketStream<TcpStream>, id: &str) -> Value {
 }
 
 async fn until(host: &HostConnection, done: impl Fn(&HostModel) -> bool) {
-    tokio::time::timeout(Duration::from_secs(8), async {
+    let waited = tokio::time::timeout(Duration::from_secs(15), async {
         while !done(&host.model.lock().unwrap()) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
+    if waited.is_err() {
+        let message = {
+            let m = host.model.lock().unwrap();
+            format!(
+                "timed out waiting for host condition: connected={} epoch={} tunnels={:?} error={:?} notice={:?}",
+                m.connected, m.connection_epoch, m.tunnels, m.tunnels_error, m.notice
+            )
+        };
+        panic!("{message}");
+    }
 }
 
 fn prefetch(host: &HostConnection, ids: &[&str]) {

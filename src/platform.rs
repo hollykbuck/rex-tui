@@ -41,6 +41,7 @@ pub mod fs;
 pub(crate) mod group;
 pub(crate) mod listener;
 pub mod local;
+pub mod local_socket;
 pub mod net;
 pub(crate) mod notifications;
 #[cfg(unix)]

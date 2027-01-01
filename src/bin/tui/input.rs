@@ -13,7 +13,7 @@ use ratatui::{layout::Rect, widgets::ListState};
 use rex_rune::{
     connection::{
         Command, HostCommand, HostConnection, HumanClose, LayoutDrop, OwnMode,
-        tailscale::TailscaleAction,
+        tailscale::TailscaleAction, tunnels::TunnelMode,
     },
     hosts::canonical_endpoint,
     layout,
@@ -33,16 +33,17 @@ use std::time::{Duration, Instant};
 
 use crate::{
     modals::{
-        ServerAction, TreePickerTarget, execute_tab_menu_action, open_tab_menu, server_panel_items,
-        settings_rows, tree_picker_rows,
+        ServerAction, TreePickerTarget, execute_tab_menu_action, forward_panel_rows, open_tab_menu,
+        server_panel_items, settings_rows, tree_picker_rows,
     },
     render::{activate_sidebar_row, set_sidebar_collapsed, tab_drop_target},
     snapshot::{Snapshot, pane_content_rect},
     state::{
-        CloseConfirm, CopyModeState, HostEditState, HostEntry, HostSwitcherState, MouseDragState,
-        SearchState, SelectionState, ServerPanelState, SettingId, SettingsModalState,
-        SettingsSection, SidebarAction, TabDragState, ToastLevel, TreePickerState, TuiHostConfig,
-        TuiState, host_label_from_endpoint, parse_prefix_spec,
+        CloseConfirm, CopyModeState, ForwardField, ForwardFormState, ForwardPanelState,
+        HostEditState, HostEntry, HostSwitcherState, MouseDragState, SearchState, SelectionState,
+        ServerPanelState, SettingId, SettingsModalState, SettingsSection, SidebarAction,
+        TabDragState, ToastLevel, TreePickerState, TuiHostConfig, TuiState,
+        host_label_from_endpoint, parse_prefix_spec,
     },
     theme::{
         ThemePickerKind, apply_theme_picker_entry, filtered_theme_entries, open_theme_picker,
@@ -99,6 +100,11 @@ pub(crate) fn handle_key(
 
     if let Some(panel) = state.server_panel.take() {
         handle_server_panel_key(host, snap, state, panel, key);
+        return;
+    }
+
+    if let Some(panel) = state.forward_panel.take() {
+        handle_forward_panel_key(host, snap, state, panel, key);
         return;
     }
 
@@ -586,6 +592,247 @@ fn handle_settings_key(host: &HostConnection, state: &mut TuiState, key: KeyEven
         },
         _ => {}
     }
+}
+
+fn close_forward_panel(host: &HostConnection, snap: &Snapshot, state: &mut TuiState) {
+    let _ = host.commands.send(HostCommand::WatchTunnels {
+        epoch: snap.server.epoch,
+        session: None,
+        all: false,
+    });
+    state.forward_panel = None;
+}
+
+fn submit_forward_form(
+    host: &HostConnection,
+    snap: &Snapshot,
+    state: &mut TuiState,
+    form: &mut ForwardFormState,
+) -> bool {
+    let result = (|| -> Result<rex_rune::connection::tunnels::TunnelRequest, String> {
+        let Some(session) = snap.session_id.as_deref() else {
+            return Err("No session is selected".into());
+        };
+        let request = form.build_request(session)?;
+        request.validate(snap.api_revision.unwrap_or(0))?;
+        Ok(request)
+    })();
+    match result {
+        Ok(request) => {
+            let summary = format!("Creating forward: {}", form.mode.label());
+            let _ = host.commands.send(HostCommand::CreateTunnel {
+                epoch: snap.server.epoch,
+                request,
+            });
+            state.copy_notice = Some(summary);
+            true
+        }
+        Err(message) => {
+            form.error = Some(message);
+            false
+        }
+    }
+}
+
+fn handle_forward_panel_key(
+    host: &HostConnection,
+    snap: &Snapshot,
+    state: &mut TuiState,
+    mut panel: ForwardPanelState,
+    key: KeyEvent,
+) {
+    if panel.form.is_some() {
+        if panel.form.as_ref().is_some_and(|f| f.editing) {
+            let field = panel.form.as_ref().and_then(|f| f.current_field());
+            let Some(field) = field else {
+                if let Some(form) = panel.form.as_mut() {
+                    form.editing = false;
+                }
+                state.forward_panel = Some(panel);
+                return;
+            };
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => {
+                    if let Some(form) = panel.form.as_mut() {
+                        form.editing = false;
+                    }
+                }
+                KeyCode::Backspace => {
+                    if let Some(form) = panel.form.as_mut()
+                        && let Some(text) = form.text_mut(field)
+                    {
+                        text.pop();
+                    }
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if let Some(form) = panel.form.as_mut()
+                        && let Some(text) = form.text_mut(field)
+                        && text.chars().count() < 255
+                    {
+                        text.push(c);
+                    }
+                }
+                _ => {}
+            }
+            if let Some(form) = panel.form.as_mut() {
+                form.error = None;
+            }
+            state.forward_panel = Some(panel);
+            return;
+        }
+
+        let current = panel.form.as_ref().and_then(|f| f.current_field());
+        let submit = match key.code {
+            KeyCode::Char('s') => true,
+            KeyCode::Enter | KeyCode::Char(' ') => current == Some(ForwardField::Submit),
+            _ => false,
+        };
+        if submit {
+            let started = if let Some(form) = panel.form.as_mut() {
+                submit_forward_form(host, snap, state, form)
+            } else {
+                false
+            };
+            if started {
+                panel.form = None;
+            }
+            state.forward_panel = Some(panel);
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                panel.form = None;
+            }
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
+                if let Some(form) = panel.form.as_mut() {
+                    form.move_field(-1);
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                if let Some(form) = panel.form.as_mut() {
+                    form.move_field(1);
+                }
+            }
+            KeyCode::Left | KeyCode::Right => {
+                if let Some(form) = panel.form.as_mut()
+                    && let Some(field) = form.current_field()
+                {
+                    if field.is_toggle() {
+                        form.change_toggle(field, key.code == KeyCode::Right);
+                        form.error = None;
+                    } else if key.code == KeyCode::Left {
+                        form.move_field(-1);
+                    } else {
+                        form.move_field(1);
+                    }
+                }
+            }
+            KeyCode::Char(' ') => {
+                if let Some(form) = panel.form.as_mut()
+                    && let Some(field) = form.current_field()
+                    && field.is_toggle()
+                {
+                    form.change_toggle(field, true);
+                    form.error = None;
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(form) = panel.form.as_mut()
+                    && let Some(field) = form.current_field()
+                {
+                    if field.is_text() {
+                        form.editing = true;
+                        form.error = None;
+                    } else if field.is_toggle() {
+                        form.change_toggle(field, true);
+                        form.error = None;
+                    }
+                }
+            }
+            _ => {}
+        }
+        state.forward_panel = Some(panel);
+        return;
+    }
+
+    let rows = forward_panel_rows(snap, panel.all_sessions);
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => {
+            close_forward_panel(host, snap, state);
+            return;
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            move_list_selection(&mut panel.list, rows.len(), -1);
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            move_list_selection(&mut panel.list, rows.len(), 1);
+        }
+        KeyCode::Char('n') => {
+            panel.form = Some(ForwardFormState::new(TunnelMode::Local));
+        }
+        KeyCode::Char('s') => {
+            panel.form = Some(ForwardFormState::new(TunnelMode::SshAgent));
+        }
+        KeyCode::Char('a') => {
+            panel.all_sessions = !panel.all_sessions;
+            panel.list.select(Some(0));
+            panel.last_keys.clear();
+            panel.watch = None;
+        }
+        KeyCode::Char('r') | KeyCode::Char('R') => {
+            let _ = host.commands.send(HostCommand::RefreshTunnels {
+                epoch: snap.server.epoch,
+            });
+            state.copy_notice = Some("Refreshing forwards...".into());
+        }
+        KeyCode::Enter => {
+            if let Some(index) = panel.list.selected()
+                && let Some(view) = rows.get(index)
+            {
+                let listen = view.listen_display();
+                if listen != "-" {
+                    copy_to_clipboard_osc52(&listen);
+                    let msg = format!("Copied {}", listen);
+                    state.push_toast("Forward", msg.clone(), ToastLevel::Success);
+                    state.copy_notice = Some(msg);
+                }
+            }
+        }
+        KeyCode::Char('f') | KeyCode::Char('c') | KeyCode::Delete => {
+            if let Some(index) = panel.list.selected()
+                && let Some(view) = rows.get(index)
+            {
+                let _ = host.commands.send(HostCommand::CloseTunnel {
+                    epoch: snap.server.epoch,
+                    session: view.session.clone(),
+                    block: view.block_id.clone(),
+                });
+                state.copy_notice = Some(format!("Closing {} forward...", view.role.label()));
+            }
+        }
+        KeyCode::Char('t') => {
+            if let Some(index) = panel.list.selected()
+                && let Some(view) = rows.get(index)
+            {
+                if view.state == rex_rune::connection::tunnels::TunnelState::Active
+                    && view.owner.is_some()
+                {
+                    state.copy_notice =
+                        Some("Forward is active; close it before taking it over.".into());
+                } else {
+                    let _ = host.commands.send(HostCommand::TakeoverTunnel {
+                        epoch: snap.server.epoch,
+                        session: view.session.clone(),
+                        block: view.block_id.clone(),
+                    });
+                    state.copy_notice =
+                        Some(format!("Taking over {} forward...", view.role.label()));
+                }
+            }
+        }
+        _ => {}
+    }
+    state.forward_panel = Some(panel);
 }
 
 fn handle_server_panel_key(
@@ -1209,6 +1456,12 @@ fn handle_prefix_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiStat
         }
         KeyCode::Char('?') => {
             state.help_open = true;
+        }
+        KeyCode::Char('f') => {
+            state.forward_panel = Some(ForwardPanelState::new(false));
+        }
+        KeyCode::Char('F') => {
+            state.forward_panel = Some(ForwardPanelState::new(true));
         }
         KeyCode::Char('H') => {
             let hosts = state.merged_hosts(&snap.shared_hosts);

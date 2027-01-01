@@ -1,12 +1,15 @@
 //! Modal overlays and popup action helpers (session picker, host switcher, server panel, settings, help, tab menu, close confirm).
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
 };
 use rex_rune::{
-    connection::{HostCommand, HostConnection},
+    connection::{
+        HostCommand, HostConnection,
+        tunnels::{TunnelMode, TunnelRole, TunnelState, TunnelView},
+    },
     hosts::canonical_endpoint,
     settings::terminal::CursorStyle as RexCursorStyle,
 };
@@ -17,8 +20,8 @@ use crate::{
     render::{format_tab_program_tag, render_vt_frame, switch_to_tab, tab_indicator_suffix},
     snapshot::{PickerPaneEntry, Snapshot, normalized_to_rect},
     state::{
-        CloseConfirm, HostSwitcherState, ServerPanelState, SettingId, SettingsModalState,
-        SettingsSection, TabMenuState, TreePickerState, TuiState,
+        CloseConfirm, ForwardField, ForwardPanelState, HostSwitcherState, ServerPanelState,
+        SettingId, SettingsModalState, SettingsSection, TabMenuState, TreePickerState, TuiState,
     },
     theme::{ThemePickerKind, TuiTheme, filtered_theme_entries, terminal_theme_label},
     ui::{centered_rect, modal_block},
@@ -256,7 +259,7 @@ fn render_picker_preview(
     if panes.is_empty() {
         let msg = Paragraph::new(Line::from(Span::styled(
             "  (no cached terminal frame — press Enter to attach)",
-            Style::default().fg(theme.muted),
+            Style::default().fg(readable_on(theme.muted, theme.popover, 4.5)),
         )));
         f.render_widget(msg, area);
         return;
@@ -1140,6 +1143,7 @@ pub(crate) fn render_help_modal(
         Line::from("  C              New session"),
         Line::from("  H              Host switcher (saved + shared + custom)"),
         Line::from("  I              Server info, Tailscale, & Device Pairing"),
+        Line::from("  f / F          Forward list (current session / all sessions)"),
         Line::from("  b / e          Toggle sidebar / focus sidebar"),
         Line::from("  ,              Settings (tui.json + workspace.json)"),
         Line::from("  ? / d          This help / detach & quit"),
@@ -1191,9 +1195,470 @@ pub(crate) fn render_close_confirm(
     f.render_widget(dialog, popup);
 }
 
+pub(crate) fn forward_panel_rows(snap: &Snapshot, all_sessions: bool) -> Vec<TunnelView> {
+    snap.tunnels
+        .iter()
+        .filter(|v| all_sessions || snap.session_id.as_deref().is_some_and(|s| v.session == s))
+        .cloned()
+        .collect()
+}
+
+/// Keep the Forward panel's selection on the same forward across refreshes and removals.
+pub(crate) fn sync_forward_panel(snap: &Snapshot, state: &mut TuiState) {
+    let Some(panel) = state.forward_panel.as_mut() else {
+        return;
+    };
+    let rows = forward_panel_rows(snap, panel.all_sessions);
+    let previous = panel
+        .list
+        .selected()
+        .and_then(|index| panel.last_keys.get(index).cloned());
+    let selected = if rows.is_empty() {
+        None
+    } else {
+        previous
+            .and_then(|(session, block)| {
+                rows.iter()
+                    .position(|v| v.session == session && v.block_id == block)
+            })
+            .or_else(|| panel.list.selected().map(|index| index.min(rows.len() - 1)))
+            .or(Some(0))
+    };
+    panel.list.select(selected);
+    panel.last_keys = rows
+        .iter()
+        .map(|v| (v.session.clone(), v.block_id.clone()))
+        .collect();
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn readable_on(color: Color, bg: Color, floor: f32) -> Color {
+    if let (Color::Rgb(r, g, b), Color::Rgb(br, bg_, bb)) = (color, bg) {
+        let ink = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+        let background = (u32::from(br) << 16) | (u32::from(bg_) << 8) | u32::from(bb);
+        if rex_rune::color::contrast(ink, background) >= floor {
+            return color;
+        }
+        let dark = !rex_rune::color::is_light(background);
+        crate::theme::rgb_color(rex_rune::color::readable_tone(
+            ink,
+            &[background],
+            dark,
+            floor,
+        ))
+    } else {
+        color
+    }
+}
+
+fn forward_state_style(state: TunnelState, theme: &TuiTheme) -> Style {
+    match state {
+        TunnelState::Active => Style::default()
+            .fg(readable_on(theme.live, theme.popover, 4.5))
+            .add_modifier(Modifier::BOLD),
+        TunnelState::Away => Style::default().fg(readable_on(theme.muted, theme.popover, 4.5)),
+        TunnelState::Orphaned => Style::default()
+            .fg(readable_on(theme.warning, theme.popover, 4.5))
+            .add_modifier(Modifier::BOLD),
+        TunnelState::Failed => Style::default()
+            .fg(readable_on(theme.danger, theme.popover, 4.5))
+            .add_modifier(Modifier::BOLD),
+    }
+}
+
+fn forward_role_style(role: TunnelRole, theme: &TuiTheme) -> Style {
+    match role {
+        TunnelRole::Local => Style::default()
+            .fg(readable_on(theme.accent, theme.popover, 4.5))
+            .add_modifier(Modifier::BOLD),
+        TunnelRole::Remote => Style::default()
+            .fg(readable_on(theme.accent2, theme.popover, 4.5))
+            .add_modifier(Modifier::BOLD),
+        TunnelRole::SshAgent => Style::default()
+            .fg(readable_on(theme.warning, theme.popover, 4.5))
+            .add_modifier(Modifier::BOLD),
+    }
+}
+
+pub(crate) fn render_forward_panel(
+    f: &mut ratatui::Frame<'_>,
+    snap: &Snapshot,
+    panel: &mut ForwardPanelState,
+    session_label: &str,
+    theme: &TuiTheme,
+    area: Rect,
+) {
+    if let Some(form) = &panel.form {
+        render_forward_form(f, form, theme, area);
+        return;
+    }
+    let rows = forward_panel_rows(snap, panel.all_sessions);
+    if rows.is_empty() {
+        panel.list.select(None);
+    } else if panel
+        .list
+        .selected()
+        .is_none_or(|index| index >= rows.len())
+    {
+        panel.list.select(Some(0));
+    }
+    let width = (area.width * 86 / 100).max(48).min(area.width);
+    let height = (area.height * 78 / 100).max(12).min(area.height);
+    let popup = centered_rect(area, width, height);
+    f.render_widget(Clear, popup);
+
+    let scope = if panel.all_sessions {
+        "all sessions".to_owned()
+    } else {
+        format!("session {session_label}")
+    };
+    let title = format!(
+        " Forwards: {} (Enter: copy listen, n: new, s: ssh-agent, f/c: close, t: take over, a: all, r: refresh, Esc: close) ",
+        truncate_chars(&scope, width.saturating_sub(20) as usize)
+    );
+    let outer = modal_block(
+        truncate_chars(&title, width.saturating_sub(2) as usize),
+        theme.accent,
+        theme.popover,
+    )
+    .style(Style::default().bg(theme.popover).fg(theme.ink));
+    let inner = outer.inner(popup);
+    f.render_widget(outer, popup);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(2)])
+        .split(inner);
+    let body = chunks[0];
+    let footer = chunks[1];
+
+    let supported = snap
+        .api_revision
+        .is_none_or(|rev| rev >= rex_rune::connection::tunnels::MIN_API_REVISION);
+    if !snap.connected && rows.is_empty() {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "  Offline — connect to the host to manage forwards.",
+                Style::default().fg(readable_on(theme.warning, theme.popover, 4.5)),
+            )))
+            .style(Style::default().bg(theme.popover)),
+            body,
+        );
+    } else if !supported {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(
+                    "  This server does not support tunnel blocks (requires Rex Server API {} or newer).",
+                    rex_rune::connection::tunnels::MIN_API_REVISION
+                ),
+                Style::default().fg(readable_on(theme.warning, theme.popover, 4.5)),
+            )))
+            .style(Style::default().bg(theme.popover)),
+            body,
+        );
+    } else if rows.is_empty() && (snap.tunnels_loading || !snap.tunnels_loaded) {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "  Loading forwards…",
+                Style::default().fg(readable_on(theme.muted, theme.popover, 4.5)),
+            )))
+            .style(Style::default().bg(theme.popover)),
+            body,
+        );
+    } else if rows.is_empty() {
+        let text = format!(
+            "  No forwards in {scope}. Press n to create one or s for an SSH agent forward."
+        );
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_chars(&text, body.width as usize),
+                Style::default().fg(readable_on(theme.muted, theme.popover, 4.5)),
+            )))
+            .style(Style::default().bg(theme.popover)),
+            body,
+        );
+    } else {
+        let address_room = (body.width as usize).saturating_sub(34).max(8);
+        let detail_room = (body.width as usize).saturating_sub(8).max(8);
+        let selected_index = panel.list.selected();
+        let selected_style = Style::default()
+            .fg(theme.on_accent)
+            .bg(theme.accent)
+            .add_modifier(Modifier::BOLD);
+        let selected_plain = Style::default().fg(theme.on_accent).bg(theme.accent);
+        let items: Vec<ListItem> = rows
+            .iter()
+            .enumerate()
+            .map(|(index, view)| {
+                let selected = selected_index == Some(index);
+                let role_style = if selected {
+                    selected_style
+                } else {
+                    forward_role_style(view.role, theme)
+                };
+                let state_style = if selected {
+                    selected_style
+                } else {
+                    forward_state_style(view.state, theme)
+                };
+                let ink_style = if selected {
+                    selected_plain
+                } else {
+                    Style::default().fg(theme.ink)
+                };
+                let muted_style = if selected {
+                    selected_plain
+                } else {
+                    Style::default().fg(readable_on(theme.muted, theme.popover, 4.5))
+                };
+                let listen = truncate_chars(&view.listen_display(), address_room / 2 + 2);
+                let connect = truncate_chars(&view.connect_display(), address_room / 2 + 2);
+                let conn_word = if view.connections == 1 {
+                    "conn"
+                } else {
+                    "conns"
+                };
+                let line1 = Line::from(vec![
+                    Span::styled(format!(" {} ", view.role.label()), role_style),
+                    Span::styled(format!("[{}] ", view.state.label()), state_style),
+                    Span::styled(format!("{listen} → {connect}"), ink_style),
+                    Span::styled(format!("  {} {conn_word}", view.connections), muted_style),
+                ]);
+                let mut detail_text = format!("    {}", view.label);
+                if view.state == TunnelState::Orphaned {
+                    detail_text.push_str("  ! orphaned: no owner; press c to close");
+                } else if let Some(error) = &view.error {
+                    detail_text.push_str("  ! ");
+                    detail_text.push_str(error);
+                } else if let Some(owner) = &view.owner {
+                    detail_text.push_str("  owner: ");
+                    detail_text.push_str(owner);
+                }
+                if view.role == TunnelRole::SshAgent && view.ssh_agent {
+                    detail_text.push_str("  [ssh-agent]");
+                }
+                let detail_style = if selected {
+                    selected_plain
+                } else if view.state == TunnelState::Orphaned || view.error.is_some() {
+                    Style::default().fg(readable_on(theme.warning, theme.popover, 4.5))
+                } else {
+                    muted_style
+                };
+                let line2 = Line::from(Span::styled(
+                    truncate_chars(&detail_text, detail_room),
+                    detail_style,
+                ));
+                ListItem::new(vec![line1, line2])
+            })
+            .collect();
+        let list = List::new(items)
+            .style(Style::default().bg(theme.popover).fg(theme.ink))
+            .highlight_style(list_highlight_style(theme));
+        f.render_stateful_widget(list, body, &mut panel.list);
+    }
+
+    let mut footer_lines = Vec::new();
+    if let Some(error) = &snap.tunnels_error {
+        footer_lines.push(Line::from(Span::styled(
+            truncate_chars(&format!("  Error: {error}"), footer.width as usize),
+            Style::default()
+                .fg(readable_on(theme.danger, theme.popover, 4.5))
+                .add_modifier(Modifier::BOLD),
+        )));
+    } else if !snap.connected {
+        footer_lines.push(Line::from(Span::styled(
+            "  Offline: showing last known forwards.",
+            Style::default().fg(readable_on(theme.warning, theme.popover, 4.5)),
+        )));
+    } else {
+        footer_lines.push(Line::from(""));
+    }
+    let scope_hint = if panel.all_sessions {
+        "a: current session"
+    } else {
+        "a: all sessions"
+    };
+    footer_lines.push(Line::from(Span::styled(
+        format!("  n: new  s: ssh-agent  f/c: close  t: take over  Enter: copy  {scope_hint}  r: refresh  Esc: close"),
+        Style::default().fg(readable_on(theme.muted, theme.popover, 4.5)),
+    )));
+    f.render_widget(
+        Paragraph::new(footer_lines).style(Style::default().bg(theme.popover)),
+        footer,
+    );
+}
+
+fn render_forward_form(
+    f: &mut ratatui::Frame<'_>,
+    form: &crate::state::ForwardFormState,
+    theme: &TuiTheme,
+    area: Rect,
+) {
+    let fields = form.fields();
+    let width = area.width.clamp(40, 76);
+    let height = area.height.min((fields.len() as u16 + 5).max(9));
+    let popup = centered_rect(area, width, height);
+    f.render_widget(Clear, popup);
+    let mut lines: Vec<Line> = Vec::new();
+    for (index, field) in fields.iter().enumerate() {
+        let current = index == form.field;
+        let marker = if current { ">" } else { " " };
+        let label = field.label();
+        let value = match field {
+            ForwardField::Mode => form.mode.description().to_owned(),
+            ForwardField::ListenType => {
+                if form.listen_unix {
+                    "Unix socket".into()
+                } else {
+                    "TCP".into()
+                }
+            }
+            ForwardField::TargetType => {
+                if form.target_unix {
+                    "Unix socket".into()
+                } else {
+                    "TCP".into()
+                }
+            }
+            ForwardField::Submit => "[ Create forward ]".into(),
+            _ => form.text(*field).cloned().unwrap_or_default(),
+        };
+        let shown = if current && form.editing && field.is_text() {
+            format!("{value}_")
+        } else {
+            value
+        };
+        let line_text = if *field == ForwardField::Submit {
+            format!("{marker} {label}{shown}")
+        } else {
+            format!("{marker} {label:<15} {shown}")
+        };
+        let style = if current {
+            Style::default()
+                .fg(readable_on(theme.accent, theme.popover, 4.5))
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.ink)
+        };
+        lines.push(Line::from(Span::styled(
+            truncate_chars(&line_text, width.saturating_sub(4) as usize),
+            style,
+        )));
+    }
+    lines.push(Line::from(""));
+    if let Some(error) = &form.error {
+        lines.push(Line::from(Span::styled(
+            truncate_chars(&format!("! {error}"), width.saturating_sub(4) as usize),
+            Style::default()
+                .fg(readable_on(theme.danger, theme.popover, 4.5))
+                .add_modifier(Modifier::BOLD),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            if form.editing {
+                "Type text   Enter/Esc: confirm field   ↑/↓: next field"
+            } else {
+                "↑/↓: field   ←/→/Space: toggle   Enter: edit/create   s: create   Esc: back"
+            },
+            Style::default().fg(readable_on(theme.muted, theme.popover, 4.5)),
+        )));
+    }
+    let title = format!(
+        " New Forward — {} ",
+        match form.mode {
+            TunnelMode::Local => "Local (-L)",
+            TunnelMode::Remote => "Remote (-R)",
+            TunnelMode::SshAgent => "SSH agent",
+        }
+    );
+    let dialog = Paragraph::new(lines).block(
+        modal_block(title, theme.accent, theme.popover)
+            .style(Style::default().bg(theme.popover).fg(theme.ink)),
+    );
+    f.render_widget(dialog, popup);
+}
+
 #[cfg(test)]
 mod tests {
-    use super::SettingsSection;
+    use super::{SettingsSection, forward_role_style, forward_state_style};
+    use crate::theme::TuiTheme;
+    use ratatui::style::Color;
+    use rex_rune::{
+        chrome_theme::BUILTINS,
+        color::contrast,
+        connection::tunnels::{TunnelRole, TunnelState},
+    };
+
+    fn rgb(color: Color) -> u32 {
+        match color {
+            Color::Rgb(r, g, b) => (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b),
+            other => panic!("expected RGB, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn forward_panel_state_and_role_colors_meet_contrast_on_every_builtin_theme() {
+        for builtin in BUILTINS {
+            let theme = TuiTheme::from_chrome(&builtin.chrome);
+            let popover = rgb(theme.popover);
+            for state in [
+                TunnelState::Active,
+                TunnelState::Away,
+                TunnelState::Orphaned,
+                TunnelState::Failed,
+            ] {
+                let fg = forward_state_style(state, &theme).fg.expect("state colour");
+                let ratio = contrast(rgb(fg), popover);
+                assert!(
+                    ratio >= 4.5,
+                    "{}: state {state:?} ratio {ratio:.2}",
+                    builtin.name
+                );
+            }
+            for role in [TunnelRole::Local, TunnelRole::Remote, TunnelRole::SshAgent] {
+                let fg = forward_role_style(role, &theme).fg.expect("role colour");
+                let ratio = contrast(rgb(fg), popover);
+                assert!(
+                    ratio >= 4.5,
+                    "{}: role {role:?} ratio {ratio:.2}",
+                    builtin.name
+                );
+            }
+            let muted = super::readable_on(theme.muted, theme.popover, 4.5);
+            let ratio = contrast(rgb(muted), popover);
+            assert!(
+                ratio >= 4.5,
+                "{}: muted footer ratio {ratio:.2}",
+                builtin.name
+            );
+            for warning in [theme.warning, theme.danger] {
+                let adjusted = super::readable_on(warning, theme.popover, 4.5);
+                assert!(
+                    contrast(rgb(adjusted), popover) >= 4.5,
+                    "{}: warning/danger ratio",
+                    builtin.name
+                );
+            }
+            assert!(
+                contrast(rgb(theme.on_accent), rgb(theme.accent)) >= 4.5,
+                "{}: selected row contrast",
+                builtin.name
+            );
+        }
+    }
 
     #[test]
     fn settings_section_steps_wrap_around() {

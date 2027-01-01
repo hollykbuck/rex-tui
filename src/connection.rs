@@ -43,6 +43,7 @@ mod status_sweep;
 pub mod tailscale;
 mod title_wake;
 pub mod titles;
+pub mod tunnels;
 mod view_fetch;
 
 pub use active_tab::LocalTab;
@@ -952,6 +953,12 @@ pub struct HostModel {
     pub program_resume_reading: HashSet<String>,
     /// This API 24+ connection explicitly refused the read as unsupported.
     pub program_resume_unsupported: bool,
+    /// Tunnel forwards (`com.superlogical.tunnel`) in the watched session or all sessions.
+    pub tunnels: Vec<tunnels::TunnelView>,
+    pub tunnels_loading: bool,
+    pub tunnels_loaded: bool,
+    /// Why the last tunnel listing or action failed.
+    pub tunnels_error: Option<String>,
 }
 impl HostModel {
     /// Whether the host is offline and waits for a person's Retry (#506).
@@ -1475,6 +1482,42 @@ pub enum HostCommand {
         epoch: u64,
         host_id: String,
     },
+    /// Watch the forward list for `session` (or every session), and read it now.
+    /// `session: None` stops watching.
+    WatchTunnels {
+        epoch: u64,
+        session: Option<String>,
+        all: bool,
+    },
+    /// Re-read the watched forward list on this connection.
+    RefreshTunnels {
+        epoch: u64,
+    },
+    /// Create a native `rex forward` tunnel block and carry its local side (API 14+).
+    CreateTunnel {
+        epoch: u64,
+        request: tunnels::TunnelRequest,
+    },
+    /// Close a tunnel block on this connection only.
+    CloseTunnel {
+        epoch: u64,
+        session: String,
+        block: String,
+    },
+    /// Claim an away or orphaned tunnel block and carry its local side again.
+    TakeoverTunnel {
+        epoch: u64,
+        session: String,
+        block: String,
+    },
+    /// Internal: a relay task asks the control connection for one `data.connect` stream.
+    TunnelTicket {
+        epoch: u64,
+        session: String,
+        block: String,
+        data_ref: String,
+        reply: tokio::sync::oneshot::Sender<std::result::Result<String, String>>,
+    },
     Action {
         generation: u64,
         request: Box<rexrs::api::client::Action>,
@@ -1666,6 +1709,8 @@ struct ControlState {
     ports_reads: ports::Reader,
     resume_seq: HashMap<String, u64>,
     resume_reads: program_resume::Reader,
+    /// Native tunnel forwards carried by this control connection.
+    tunnels: tunnels::Manager,
 }
 
 impl ControlState {
@@ -1938,6 +1983,8 @@ impl Shared {
                 m.program_resume_unsupported = false;
                 m.focus_history_result = None;
                 m.session_close_checks.clear();
+                m.tunnels_loading = false;
+                m.tunnels_loaded = false;
             }
             let epoch = m.connection_epoch;
             for terminal in m.terminals.values() {
@@ -3161,6 +3208,12 @@ async fn handle_event(
                 .await?;
                 return Ok(());
             }
+            if event_type == "block_event" && block_event_name == Some("connection_requested") {
+                if let Some(block) = dropped_block {
+                    state.tunnels.request_dropped(shared, block);
+                }
+                return Ok(());
+            }
             if event_type.is_empty() || (event_type == "block_event" && block_event_name.is_none())
             {
                 ports::handle_dropped(control, shared, state, session_id, dropped_block, event.seq)
@@ -3267,6 +3320,7 @@ async fn handle_event(
                 .as_str()
                 .or(event.session_id.as_deref())
             {
+                state.tunnels.session_removed(shared, id);
                 remove_session(shared, workers, state, sweep, id);
             }
         }
@@ -3325,6 +3379,7 @@ async fn handle_event(
                     m.terminals.remove(block);
                     m.forget_block(block);
                 });
+                state.tunnels.block_closed(shared, block);
             }
             if let Some(id) = event.session_id.as_deref()
                 && shared
@@ -3352,6 +3407,25 @@ async fn handle_event(
             }
         }
         "block_event" => {
+            if event.payload["creator_name"] == tunnels::CREATOR
+                && event.payload["name"] == "connection_requested"
+            {
+                if let (Some(session), Some(block)) = (
+                    event
+                        .session_id
+                        .as_deref()
+                        .or_else(|| event.payload["session_id"].as_str()),
+                    event.payload["block_id"].as_str(),
+                ) {
+                    state.tunnels.connection_requested(
+                        shared,
+                        session,
+                        block,
+                        &event.payload["payload"],
+                    );
+                }
+                return Ok(());
+            }
             if clipboard::is_copy(&event.payload) {
                 if let (Some(session), Some(block)) = (
                     event.session_id.as_deref(),
@@ -3448,8 +3522,13 @@ async fn handle_event(
         // Becoming the owner, even without a resize, makes the block themable.
         "block_owner_changed" => {
             if let Some(block) = event.payload["block_id"].as_str() {
-                shared.update(|m| m.set_owner(block, event.payload["owner"].as_str()));
+                let owner = event.payload["owner"].as_str();
+                shared.update(|m| m.set_owner(block, owner));
+                state.tunnels.owner_changed(shared, block, owner);
             }
+        }
+        "block_created" => {
+            state.tunnels.note_change();
         }
         _ => {}
     }
@@ -3675,11 +3754,19 @@ async fn run_host(
                 m.program_resume.clear();
                 m.program_resume_reading.clear();
                 m.program_resume_unsupported = false;
+                m.tunnels.clear();
+                m.tunnels_loading = false;
+                m.tunnels_loaded = false;
+                m.tunnels_error = None;
                 m.activity_epoch += 1;
                 m.activity_reading = true;
                 m.activity_incomplete = false;
             });
-            let mut state = ControlState { prompts_enabled, ..Default::default() };
+            let mut state = ControlState {
+                prompts_enabled,
+                tunnels: tunnels::Manager::new(shared.clone(), sender.clone(), endpoint.clone()),
+                ..Default::default()
+            };
             let mut sweep = status_sweep::Reader::default();
             let mut downloads = downloads::Downloads::default();
             #[cfg(test)]
@@ -3829,6 +3916,9 @@ async fn run_host(
                 }
                 if !exclusive {
                     pairing_change.poll(&mut control, &mut server_reads, shared).await?;
+                }
+                if !exclusive && state.tunnels.wants_refresh() {
+                    state.tunnels.refresh(&mut control, shared).await?;
                 }
                 if metadata_due && !exclusive && inputs.in_flight() == 0 {
                     if !state.recovered.is_empty() {
@@ -4230,6 +4320,36 @@ async fn run_host(
                         let Ok(mut command) = command else { let _ = control.close().await; return Ok(AttemptEnd::Quit); };
                         if matches!(command, HostCommand::Shutdown) { let _ = control.close().await; return Ok(AttemptEnd::Quit); }
                         if forwards.handle(&command) { continue; }
+                        if let HostCommand::TunnelTicket {
+                            epoch,
+                            session,
+                            block,
+                            data_ref,
+                            reply,
+                        } = command
+                        {
+                            if exclusive {
+                                deferred_commands.push_back(HostCommand::TunnelTicket {
+                                    epoch,
+                                    session,
+                                    block,
+                                    data_ref,
+                                    reply,
+                                });
+                            } else {
+                                tunnels::Manager::ticket_reply(
+                                    &mut control,
+                                    shared,
+                                    epoch,
+                                    session,
+                                    block,
+                                    data_ref,
+                                    reply,
+                                )
+                                .await?;
+                            }
+                            continue;
+                        }
                         // Never behind an input fence, which a later Reconnect passes.
                         if let HostCommand::PauseRetries(pause) = command {
                             paused = pause && ssh.is_some();
@@ -4939,6 +5059,9 @@ async fn run_host(
                 HostCommand::Ticket { reply, .. } => {
                     let _ = reply.send(Err("Host is reconnecting".into()));
                 }
+                HostCommand::TunnelTicket { reply, .. } => {
+                    let _ = reply.send(Err("Host is reconnecting".into()));
+                }
                 HostCommand::Terminal { session, block, command } => {
                     if !dispatch_disconnected_terminal(&mut workers, &session, &block, command, in_backoff)
                         && in_backoff
@@ -4993,6 +5116,14 @@ async fn run_host(
                         });
                     }
                 }
+                HostCommand::CreateTunnel { .. }
+                | HostCommand::TakeoverTunnel { .. }
+                | HostCommand::CloseTunnel { .. } => shared.update(|m| {
+                    let message = "Forward action not sent while disconnected. Try it again after reconnecting.";
+                    m.tunnels_error = Some(message.into());
+                    m.notice = Some(message.into());
+                }),
+                HostCommand::WatchTunnels { .. } | HostCommand::RefreshTunnels { .. } => {}
                 HostCommand::Claim { .. }
                 | HostCommand::PerformReply { .. }
                 | HostCommand::PromptReply { .. }
@@ -5714,6 +5845,101 @@ async fn handle_command(
     theme: &mut Option<SetTheme>,
 ) -> Result<CommandEffect> {
     match command {
+        HostCommand::WatchTunnels {
+            epoch,
+            session,
+            all,
+        } => {
+            if epoch == shared.model.lock().expect("host model").connection_epoch {
+                if let Some(session) = session {
+                    state.tunnels.watch(&session, all);
+                    state.tunnels.refresh(control, shared).await?;
+                } else {
+                    state.tunnels.unwatch();
+                }
+            }
+            return Ok(CommandEffect::None);
+        }
+        HostCommand::RefreshTunnels { epoch } => {
+            if epoch == shared.model.lock().expect("host model").connection_epoch {
+                state.tunnels.refresh(control, shared).await?;
+            }
+            return Ok(CommandEffect::None);
+        }
+        HostCommand::CreateTunnel { epoch, request } => {
+            if epoch != shared.model.lock().expect("host model").connection_epoch {
+                shared.update(|m| {
+                    m.tunnels_error = Some("The connection changed".into());
+                    m.notice = Some("Forward not created: the connection changed.".into());
+                });
+                return Ok(CommandEffect::None);
+            }
+            let session = request.session().to_owned();
+            let listed = shared
+                .model
+                .lock()
+                .expect("host model")
+                .sessions
+                .iter()
+                .any(|s| s.session_id == session);
+            if !listed {
+                shared.update(|m| {
+                    m.tunnels_error = Some("The session is no longer listed".into());
+                    m.notice = Some("Forward not created: the session is no longer listed.".into());
+                });
+                return Ok(CommandEffect::None);
+            }
+            if !state.attached.contains(&session) {
+                match attach(control, shared, state, sweep, &session).await {
+                    Ok(()) => {}
+                    Err(error) => {
+                        if let Some(message) =
+                            error.downcast_ref::<rexrs::Error>().and_then(|e| match e {
+                                rexrs::Error::Api(api) => {
+                                    Some(crate::download::display_text(api.message()))
+                                }
+                                _ => None,
+                            })
+                        {
+                            shared.update(|m| {
+                                m.tunnels_error = Some(message.clone());
+                                m.notice = Some(format!("Forward not created: {message}"));
+                            });
+                            return Ok(CommandEffect::None);
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            state
+                .tunnels
+                .create(control, shared, epoch, request)
+                .await?;
+            return Ok(CommandEffect::None);
+        }
+        HostCommand::CloseTunnel {
+            epoch,
+            session,
+            block,
+        } => {
+            state
+                .tunnels
+                .close(control, shared, epoch, &session, &block)
+                .await?;
+            return Ok(CommandEffect::None);
+        }
+        HostCommand::TakeoverTunnel {
+            epoch,
+            session,
+            block,
+        } => {
+            state
+                .tunnels
+                .takeover(control, shared, epoch, &session, &block)
+                .await?;
+            return Ok(CommandEffect::None);
+        }
+        HostCommand::TunnelTicket { .. } => return Ok(CommandEffect::None),
         HostCommand::PerformReply {
             epoch,
             call_id,

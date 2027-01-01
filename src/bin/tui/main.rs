@@ -41,6 +41,7 @@ use crate::{
         copy_to_clipboard_osc52, handle_key, handle_mouse, send_key_to_focused,
         sync_terminal_chrome,
     },
+    modals::sync_forward_panel,
     notifications::process_notifications,
     render::{build_sidebar_rows, keep_sidebar_selection, render},
     snapshot::{capture_snapshot, compute_layout, sync_pane_sizes},
@@ -275,6 +276,7 @@ fn run_loop(
             state.pending_selection_copy = None;
             state.confirm_close = None;
             state.session_picker = None;
+            state.forward_panel = None;
             state.host_switcher = None;
             state.settings_modal = None;
             state.help_open = false;
@@ -301,6 +303,37 @@ fn run_loop(
             state.settings.generated_titles,
             state.session_picker.is_some(),
         );
+        sync_forward_panel(&snap, state);
+        if let Some(panel) = state.forward_panel.as_mut() {
+            let desired = if snap.connected {
+                snap.session_id
+                    .clone()
+                    .map(|session| (snap.server.epoch, session, panel.all_sessions))
+            } else {
+                None
+            };
+            if desired != panel.watch {
+                match &desired {
+                    Some((epoch, session, all)) => {
+                        let _ = host.commands.send(HostCommand::WatchTunnels {
+                            epoch: *epoch,
+                            session: Some(session.clone()),
+                            all: *all,
+                        });
+                    }
+                    None => {
+                        if snap.connected {
+                            let _ = host.commands.send(HostCommand::WatchTunnels {
+                                epoch: snap.server.epoch,
+                                session: None,
+                                all: false,
+                            });
+                        }
+                    }
+                }
+                panel.watch = desired;
+            }
+        }
         let desired_prefetch: HashSet<String> = if layout.sidebar.is_some() {
             snap.sessions.iter().map(|s| s.id.clone()).collect()
         } else {

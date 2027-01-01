@@ -4,8 +4,13 @@ use clap::{Parser, Subcommand};
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::{layout::Rect, widgets::ListState};
 use rex_rune::{
-    hosts::canonical_endpoint, notify_coord::Coordinator, platform, settings::Settings,
-    terminal::CursorShape, transport,
+    connection::tunnels::{TunnelEndpoint, TunnelMode, TunnelRequest},
+    hosts::canonical_endpoint,
+    notify_coord::Coordinator,
+    platform,
+    settings::Settings,
+    terminal::CursorShape,
+    transport,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -299,6 +304,277 @@ pub(crate) struct ServerPanelState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ForwardField {
+    Mode,
+    ListenType,
+    ListenHost,
+    ListenPort,
+    ListenPath,
+    TargetType,
+    TargetHost,
+    TargetPort,
+    TargetPath,
+    AgentSocket,
+    Submit,
+}
+
+impl ForwardField {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Mode => "Direction",
+            Self::ListenType => "Listen type",
+            Self::ListenHost => "Listen address",
+            Self::ListenPort => "Listen port",
+            Self::ListenPath => "Listen socket",
+            Self::TargetType => "Connect type",
+            Self::TargetHost => "Connect host",
+            Self::TargetPort => "Connect port",
+            Self::TargetPath => "Connect socket",
+            Self::AgentSocket => "Agent socket",
+            Self::Submit => "",
+        }
+    }
+    pub(crate) fn is_text(self) -> bool {
+        matches!(
+            self,
+            Self::ListenHost
+                | Self::ListenPort
+                | Self::ListenPath
+                | Self::TargetHost
+                | Self::TargetPort
+                | Self::TargetPath
+                | Self::AgentSocket
+        )
+    }
+    pub(crate) fn is_toggle(self) -> bool {
+        matches!(self, Self::Mode | Self::ListenType | Self::TargetType)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ForwardFormState {
+    pub(crate) mode: TunnelMode,
+    pub(crate) listen_unix: bool,
+    pub(crate) listen_host: String,
+    pub(crate) listen_port: String,
+    pub(crate) listen_path: String,
+    pub(crate) target_unix: bool,
+    pub(crate) target_host: String,
+    pub(crate) target_port: String,
+    pub(crate) target_path: String,
+    pub(crate) agent_socket: String,
+    pub(crate) field: usize,
+    pub(crate) editing: bool,
+    pub(crate) error: Option<String>,
+}
+
+impl ForwardFormState {
+    pub(crate) fn new(mode: TunnelMode) -> Self {
+        Self {
+            mode,
+            listen_unix: false,
+            listen_host: "127.0.0.1".into(),
+            listen_port: "0".into(),
+            listen_path: "/tmp/forward.sock".into(),
+            target_unix: false,
+            target_host: "127.0.0.1".into(),
+            target_port: String::new(),
+            target_path: "/run/app.sock".into(),
+            agent_socket: std::env::var("SSH_AUTH_SOCK")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_default(),
+            field: 0,
+            editing: false,
+            error: None,
+        }
+    }
+
+    pub(crate) fn fields(&self) -> Vec<ForwardField> {
+        let mut fields = vec![ForwardField::Mode];
+        match self.mode {
+            TunnelMode::Local | TunnelMode::Remote => {
+                fields.push(ForwardField::ListenType);
+                if self.listen_unix {
+                    fields.push(ForwardField::ListenPath);
+                } else {
+                    fields.push(ForwardField::ListenHost);
+                    fields.push(ForwardField::ListenPort);
+                }
+                fields.push(ForwardField::TargetType);
+                if self.target_unix {
+                    fields.push(ForwardField::TargetPath);
+                } else {
+                    fields.push(ForwardField::TargetHost);
+                    fields.push(ForwardField::TargetPort);
+                }
+            }
+            TunnelMode::SshAgent => {
+                fields.push(ForwardField::AgentSocket);
+            }
+        }
+        fields.push(ForwardField::Submit);
+        fields
+    }
+
+    pub(crate) fn current_field(&self) -> Option<ForwardField> {
+        self.fields().get(self.field).copied()
+    }
+
+    pub(crate) fn move_field(&mut self, delta: isize) {
+        let len = self.fields().len() as isize;
+        if len == 0 {
+            return;
+        }
+        self.editing = false;
+        self.field = ((self.field as isize + delta).rem_euclid(len)) as usize;
+    }
+
+    pub(crate) fn text(&self, field: ForwardField) -> Option<&String> {
+        match field {
+            ForwardField::ListenHost => Some(&self.listen_host),
+            ForwardField::ListenPort => Some(&self.listen_port),
+            ForwardField::ListenPath => Some(&self.listen_path),
+            ForwardField::TargetHost => Some(&self.target_host),
+            ForwardField::TargetPort => Some(&self.target_port),
+            ForwardField::TargetPath => Some(&self.target_path),
+            ForwardField::AgentSocket => Some(&self.agent_socket),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn text_mut(&mut self, field: ForwardField) -> Option<&mut String> {
+        match field {
+            ForwardField::ListenHost => Some(&mut self.listen_host),
+            ForwardField::ListenPort => Some(&mut self.listen_port),
+            ForwardField::ListenPath => Some(&mut self.listen_path),
+            ForwardField::TargetHost => Some(&mut self.target_host),
+            ForwardField::TargetPort => Some(&mut self.target_port),
+            ForwardField::TargetPath => Some(&mut self.target_path),
+            ForwardField::AgentSocket => Some(&mut self.agent_socket),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn change_toggle(&mut self, field: ForwardField, forward: bool) {
+        match field {
+            ForwardField::Mode => {
+                self.mode = match (self.mode, forward) {
+                    (TunnelMode::Local, true) => TunnelMode::Remote,
+                    (TunnelMode::Remote, true) => TunnelMode::SshAgent,
+                    (TunnelMode::SshAgent, true) => TunnelMode::Local,
+                    (TunnelMode::Local, false) => TunnelMode::SshAgent,
+                    (TunnelMode::Remote, false) => TunnelMode::Local,
+                    (TunnelMode::SshAgent, false) => TunnelMode::Remote,
+                };
+                let len = self.fields().len();
+                self.field = self.field.min(len.saturating_sub(1));
+            }
+            ForwardField::ListenType => self.listen_unix = !self.listen_unix,
+            ForwardField::TargetType => self.target_unix = !self.target_unix,
+            _ => {}
+        }
+    }
+
+    pub(crate) fn build_request(&self, session: &str) -> Result<TunnelRequest, String> {
+        match self.mode {
+            TunnelMode::Local | TunnelMode::Remote => {
+                let listen = if self.listen_unix {
+                    let path = self.listen_path.trim();
+                    if path.is_empty() {
+                        return Err("listen socket path cannot be empty".into());
+                    }
+                    TunnelEndpoint::Unix { path: path.into() }
+                } else {
+                    let host = self.listen_host.trim();
+                    if host.is_empty() {
+                        return Err("listen address cannot be empty".into());
+                    }
+                    let port: u16 = self
+                        .listen_port
+                        .trim()
+                        .parse()
+                        .map_err(|_| "listen port must be a number from 0 to 65535")?;
+                    TunnelEndpoint::Tcp {
+                        host: host.into(),
+                        port,
+                    }
+                };
+                let target = if self.target_unix {
+                    let path = self.target_path.trim();
+                    if path.is_empty() {
+                        return Err("connect socket path cannot be empty".into());
+                    }
+                    TunnelEndpoint::Unix { path: path.into() }
+                } else {
+                    let host = self.target_host.trim();
+                    if host.is_empty() {
+                        return Err("connect host cannot be empty".into());
+                    }
+                    let port: u16 = self
+                        .target_port
+                        .trim()
+                        .parse()
+                        .map_err(|_| "connect port must be a number from 1 to 65535")?;
+                    if port == 0 {
+                        return Err("connect port must be between 1 and 65535".into());
+                    }
+                    TunnelEndpoint::Tcp {
+                        host: host.into(),
+                        port,
+                    }
+                };
+                if self.mode == TunnelMode::Local {
+                    Ok(TunnelRequest::Local {
+                        session: session.into(),
+                        listen,
+                        target,
+                    })
+                } else {
+                    Ok(TunnelRequest::Remote {
+                        session: session.into(),
+                        listen,
+                        target,
+                    })
+                }
+            }
+            TunnelMode::SshAgent => {
+                let agent = self.agent_socket.trim();
+                if agent.is_empty() {
+                    return Err("SSH_AUTH_SOCK is not set; enter an agent socket path".into());
+                }
+                Ok(TunnelRequest::SshAgent {
+                    session: session.into(),
+                    agent: agent.into(),
+                })
+            }
+        }
+    }
+}
+
+pub(crate) struct ForwardPanelState {
+    pub(crate) list: ListState,
+    pub(crate) all_sessions: bool,
+    pub(crate) form: Option<ForwardFormState>,
+    pub(crate) last_keys: Vec<(String, String)>,
+    pub(crate) watch: Option<(u64, String, bool)>,
+}
+
+impl ForwardPanelState {
+    pub(crate) fn new(all_sessions: bool) -> Self {
+        let mut list = ListState::default();
+        list.select(Some(0));
+        Self {
+            list,
+            all_sessions,
+            form: None,
+            last_keys: Vec::new(),
+            watch: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingsSection {
     General,
     Appearance,
@@ -482,6 +758,7 @@ pub(crate) struct TuiState {
     pub(crate) session_picker: Option<TreePickerState>,
     pub(crate) host_switcher: Option<HostSwitcherState>,
     pub(crate) server_panel: Option<ServerPanelState>,
+    pub(crate) forward_panel: Option<ForwardPanelState>,
     pub(crate) settings_modal: Option<SettingsModalState>,
     pub(crate) next_write_id: u64,
     pub(crate) help_open: bool,
@@ -541,6 +818,7 @@ impl TuiState {
             session_picker: None,
             host_switcher: None,
             server_panel: None,
+            forward_panel: None,
             settings_modal: None,
             next_write_id: 1,
             help_open: false,
@@ -572,6 +850,7 @@ impl TuiState {
         self.session_picker.is_some()
             || self.host_switcher.is_some()
             || self.server_panel.is_some()
+            || self.forward_panel.is_some()
             || self.settings_modal.is_some()
             || self.tab_menu.is_some()
             || self.help_open

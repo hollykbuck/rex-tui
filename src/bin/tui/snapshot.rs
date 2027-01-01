@@ -7,6 +7,7 @@ use rex_rune::{
         block_ui::{BlockUi, BlockUiExt, availability_detail, is_unavailable},
         hosts::SharedHostState,
         server_info::ServerInfo,
+        tunnels::TunnelView,
     },
     hosts::SharedHost,
     layout::{self, Side},
@@ -220,6 +221,11 @@ pub(crate) struct Snapshot {
     pub(crate) notices: Vec<DesktopNotice>,
     pub(crate) bells: Vec<(String, String)>,
     pub(crate) picker_sessions: Vec<PickerSessionEntry>,
+    pub(crate) tunnels: Vec<TunnelView>,
+    pub(crate) tunnels_loading: bool,
+    pub(crate) tunnels_loaded: bool,
+    pub(crate) tunnels_error: Option<String>,
+    pub(crate) api_revision: Option<u32>,
 }
 
 impl Snapshot {
@@ -245,6 +251,11 @@ pub(crate) fn capture_snapshot(
     let connected = model.connected;
     let status = model.status.clone();
     let notice = model.notice.clone();
+    let tunnels = model.tunnels.clone();
+    let tunnels_loading = model.tunnels_loading;
+    let tunnels_loaded = model.tunnels_loaded;
+    let tunnels_error = model.tunnels_error.clone();
+    let api_revision = model.protocol.api_revision;
     let session_id = model.selected.clone();
     let session_label = session_id
         .as_deref()
@@ -478,6 +489,11 @@ pub(crate) fn capture_snapshot(
         notices,
         bells,
         picker_sessions,
+        tunnels,
+        tunnels_loading,
+        tunnels_loaded,
+        tunnels_error,
+        api_revision,
     }
 }
 
