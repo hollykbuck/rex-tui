@@ -450,6 +450,16 @@ pub(crate) struct MouseDragState {
     pub(crate) rows: u16,
 }
 
+pub(crate) struct TabDragState {
+    pub(crate) session: String,
+    pub(crate) window: String,
+    pub(crate) start_column: u16,
+    pub(crate) column: u16,
+    pub(crate) row: u16,
+    pub(crate) moved: bool,
+    pub(crate) epoch: u64,
+}
+
 pub(crate) struct TuiState {
     pub(crate) prefix: PrefixKey,
     pub(crate) prefix_active: bool,
@@ -465,7 +475,9 @@ pub(crate) struct TuiState {
     pub(crate) prefetched_views: HashSet<String>,
     pub(crate) last_sidebar_rect: Option<Rect>,
     pub(crate) last_sidebar_rows: Vec<SidebarRow>,
+    pub(crate) last_tab_bar_rect: Option<Rect>,
     pub(crate) last_tab_hits: Vec<TabHit>,
+    pub(crate) tab_drag: Option<TabDragState>,
     pub(crate) tab_menu: Option<TabMenuState>,
     pub(crate) session_picker: Option<TreePickerState>,
     pub(crate) host_switcher: Option<HostSwitcherState>,
@@ -522,7 +534,9 @@ impl TuiState {
             prefetched_views: HashSet::new(),
             last_sidebar_rect: None,
             last_sidebar_rows: Vec::new(),
+            last_tab_bar_rect: None,
             last_tab_hits: Vec::new(),
+            tab_drag: None,
             tab_menu: None,
             session_picker: None,
             host_switcher: None,

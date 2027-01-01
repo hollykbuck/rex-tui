@@ -12,7 +12,8 @@ use crossterm::{
 use ratatui::{layout::Rect, widgets::ListState};
 use rex_rune::{
     connection::{
-        Command, HostCommand, HostConnection, HumanClose, OwnMode, tailscale::TailscaleAction,
+        Command, HostCommand, HostConnection, HumanClose, LayoutDrop, OwnMode,
+        tailscale::TailscaleAction,
     },
     hosts::canonical_endpoint,
     layout,
@@ -25,6 +26,7 @@ use rex_rune::{
         },
     },
 };
+use rexrs::api::session;
 use serde_json::json;
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
@@ -34,13 +36,13 @@ use crate::{
         ServerAction, TreePickerTarget, execute_tab_menu_action, open_tab_menu, server_panel_items,
         settings_rows, tree_picker_rows,
     },
-    render::{activate_sidebar_row, set_sidebar_collapsed},
+    render::{activate_sidebar_row, set_sidebar_collapsed, tab_drop_target},
     snapshot::{Snapshot, pane_content_rect},
     state::{
         CloseConfirm, CopyModeState, HostEditState, HostEntry, HostSwitcherState, MouseDragState,
         SearchState, SelectionState, ServerPanelState, SettingId, SettingsModalState,
-        SettingsSection, SidebarAction, ToastLevel, TreePickerState, TuiHostConfig, TuiState,
-        host_label_from_endpoint, parse_prefix_spec,
+        SettingsSection, SidebarAction, TabDragState, ToastLevel, TreePickerState, TuiHostConfig,
+        TuiState, host_label_from_endpoint, parse_prefix_spec,
     },
     theme::{
         ThemePickerKind, apply_theme_picker_entry, filtered_theme_entries, open_theme_picker,
@@ -64,6 +66,13 @@ pub(crate) fn handle_key(
             _ => {
                 state.confirm_close = Some(confirm);
             }
+        }
+        return;
+    }
+
+    if state.tab_drag.is_some() {
+        if key.code == KeyCode::Esc {
+            state.tab_drag = None;
         }
         return;
     }
@@ -1688,6 +1697,47 @@ fn update_pointer_drag(
     }
 }
 
+const TAB_DRAG_SLOP: u16 = 2;
+
+fn finish_tab_drag(
+    host: &HostConnection,
+    snap: &Snapshot,
+    state: &mut TuiState,
+    drag: TabDragState,
+    mouse: &MouseEvent,
+) {
+    if drag.epoch != snap.server.epoch || snap.session_id.as_deref() != Some(drag.session.as_str())
+    {
+        return;
+    }
+    if !drag.moved {
+        let _ = host.commands.send(HostCommand::Request {
+            method: "session.focus_window".into(),
+            payload: json!({"session_id": drag.session, "window_id": drag.window}),
+        });
+        return;
+    }
+    let Some(bar) = state.last_tab_bar_rect else {
+        return;
+    };
+    let Some(target) = tab_drop_target(
+        &snap.tabs,
+        &state.last_tab_hits,
+        bar,
+        &drag.window,
+        mouse.column,
+        mouse.row,
+    ) else {
+        return;
+    };
+    let mut operation = session::MoveWindow::new(drag.session, drag.window);
+    operation.before_window_id = target.before_window_id;
+    let _ = host.commands.send(HostCommand::LayoutDrop {
+        epoch: drag.epoch,
+        operation: LayoutDrop::MoveWindow(operation),
+    });
+}
+
 pub(crate) fn handle_mouse(
     host: &HostConnection,
     snap: &Snapshot,
@@ -1738,6 +1788,26 @@ pub(crate) fn handle_mouse(
         return;
     }
 
+    if let Some(mut drag) = state.tab_drag.take() {
+        match mouse.kind {
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if mouse.column.abs_diff(drag.start_column) >= TAB_DRAG_SLOP {
+                    drag.moved = true;
+                }
+                drag.column = mouse.column;
+                drag.row = mouse.row;
+                state.tab_drag = Some(drag);
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                finish_tab_drag(host, snap, state, drag, &mouse);
+            }
+            _ => {
+                state.tab_drag = Some(drag);
+            }
+        }
+        return;
+    }
+
     if state.mouse_drag.is_some() || state.selection.as_ref().is_some_and(|s| s.dragging) {
         match mouse.kind {
             MouseEventKind::Drag(MouseButton::Left) => {
@@ -1766,9 +1836,14 @@ pub(crate) fn handle_mouse(
     {
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                let _ = host.commands.send(HostCommand::Request {
-                    method: "session.focus_window".into(),
-                    payload: json!({"session_id": hit.session, "window_id": hit.window}),
+                state.tab_drag = Some(TabDragState {
+                    session: hit.session,
+                    window: hit.window,
+                    start_column: mouse.column,
+                    column: mouse.column,
+                    row: mouse.row,
+                    moved: false,
+                    epoch: snap.server.epoch,
                 });
             }
             MouseEventKind::Down(MouseButton::Right) => {

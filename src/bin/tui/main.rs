@@ -271,6 +271,7 @@ fn run_loop(
             state.search = None;
             state.selection = None;
             state.mouse_drag = None;
+            state.tab_drag = None;
             state.pending_selection_copy = None;
             state.confirm_close = None;
             state.session_picker = None;

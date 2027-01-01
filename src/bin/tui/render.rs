@@ -19,7 +19,7 @@ use crate::{
         render_session_picker, render_settings_modal, render_tab_menu, settings_rows,
     },
     notifications::render_toasts,
-    snapshot::{LayoutAreas, PaneBanner, Snapshot, TabIndicator},
+    snapshot::{LayoutAreas, PaneBanner, Snapshot, TabIndicator, TabSummary},
     state::{SidebarAction, SidebarRow, SidebarRowKey, TabHit, TuiState},
     theme::rgb_color,
     ui::{centered_rect, format_status_endpoint},
@@ -184,7 +184,9 @@ pub(crate) fn render(
     if let Some(tab_rect) = layout.tab_bar {
         render_tab_bar(f, snap, state, tab_rect);
     } else {
+        state.last_tab_bar_rect = None;
         state.last_tab_hits.clear();
+        state.tab_drag = None;
     }
     let main_area = layout.panes;
 
@@ -416,7 +418,61 @@ fn cell_style(cell: &Cell, default_fg: Color, default_bg: Color) -> Style {
     Style::default().fg(fg).bg(bg).add_modifier(mods)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TabDropTarget {
+    pub(crate) before_window_id: Option<String>,
+    pub(crate) marker_x: u16,
+}
+
+pub(crate) fn tab_drop_target(
+    tabs: &[TabSummary],
+    hits: &[TabHit],
+    bar: Rect,
+    dragged_window: &str,
+    column: u16,
+    row: u16,
+) -> Option<TabDropTarget> {
+    if tabs.len() < 2 || row != bar.y || column < bar.x || column >= bar.right() {
+        return None;
+    }
+    let dragged_idx = tabs.iter().position(|tab| tab.id == dragged_window)?;
+    let mut boundary = hits
+        .iter()
+        .take_while(|hit| column >= hit.rect.x + hit.rect.width / 2)
+        .count();
+    if boundary == hits.len() && hits.len() < tabs.len() {
+        boundary = tabs.len();
+    }
+    let final_index = if boundary > dragged_idx {
+        boundary - 1
+    } else {
+        boundary
+    };
+    if final_index == dragged_idx {
+        return None;
+    }
+    let remaining: Vec<&str> = tabs
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| *idx != dragged_idx)
+        .map(|(_, tab)| tab.id.as_str())
+        .collect();
+    let before_window_id = remaining.get(final_index).map(|id| (*id).to_owned());
+    let marker_x = if boundary < hits.len() {
+        hits[boundary].rect.x
+    } else {
+        hits.last()
+            .map_or(bar.x, |hit| hit.rect.right().saturating_sub(1))
+    }
+    .min(bar.right().saturating_sub(1));
+    Some(TabDropTarget {
+        before_window_id,
+        marker_x,
+    })
+}
+
 fn render_tab_bar(f: &mut ratatui::Frame<'_>, snap: &Snapshot, state: &mut TuiState, area: Rect) {
+    state.last_tab_bar_rect = Some(area);
     state.last_tab_hits.clear();
     if area.width == 0 || area.height == 0 {
         return;
@@ -481,6 +537,32 @@ fn render_tab_bar(f: &mut ratatui::Frame<'_>, snap: &Snapshot, state: &mut TuiSt
 
     let bar = Paragraph::new(Line::from(spans)).style(Style::default().bg(state.theme.ground));
     f.render_widget(bar, area);
+
+    if let Some(drag) = &state.tab_drag
+        && drag.moved
+        && drag.epoch == snap.server.epoch
+        && snap.session_id.as_deref() == Some(drag.session.as_str())
+        && let Some(target) = tab_drop_target(
+            &snap.tabs,
+            &state.last_tab_hits,
+            area,
+            &drag.window,
+            drag.column,
+            drag.row,
+        )
+    {
+        let x = target.marker_x.min(area.right().saturating_sub(1));
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "│",
+                Style::default()
+                    .fg(state.theme.accent)
+                    .bg(state.theme.ground)
+                    .add_modifier(Modifier::BOLD),
+            ))),
+            Rect::new(x, area.y, 1, 1),
+        );
+    }
 }
 
 fn render_status_bar(
@@ -955,18 +1037,20 @@ mod tests {
     use super::{
         activate_sidebar_row, build_sidebar_rows, cell_style, format_tab_program_tag,
         is_agent_program, keep_sidebar_selection, render_pane_banner, render_pane_message,
-        set_sidebar_collapsed,
+        render_tab_bar, set_sidebar_collapsed, tab_drop_target,
     };
     use crate::{
-        snapshot::{PaneBanner, capture_snapshot},
-        state::{HostEntry, PrefixKey, SidebarAction, TuiConfig, TuiState},
+        snapshot::{PaneBanner, TabSummary, capture_snapshot},
+        state::{HostEntry, PrefixKey, SidebarAction, TabHit, TuiConfig, TuiState},
         theme::{TuiTheme, rgb_color},
     };
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
     use ratatui::{Terminal, backend::TestBackend, layout::Rect};
     use rex_rune::{
         chrome_theme::ChromeTheme,
-        connection::{HostCommand, HostConnection, HostModel},
+        connection::{HostCommand, HostConnection, HostModel, LayoutDrop},
         settings::Settings,
         terminal::Cell,
     };
@@ -1212,6 +1296,180 @@ mod tests {
             ),
             "selection must not jump to the first tab"
         );
+    }
+
+    fn mouse_event(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn tab_drop_target_reorders_and_hides_noop_targets() {
+        let tabs: Vec<TabSummary> = ["a", "b", "c"]
+            .into_iter()
+            .map(|id| TabSummary {
+                id: id.into(),
+                label: id.into(),
+                active: id == "a",
+                indicator: crate::snapshot::TabIndicator::None,
+                program: None,
+                default_title: false,
+            })
+            .collect();
+        let hits: Vec<TabHit> = ["a", "b", "c"]
+            .into_iter()
+            .enumerate()
+            .map(|(idx, window)| TabHit {
+                rect: Rect::new(idx as u16 * 10, 0, 10, 1),
+                session: "s".into(),
+                window: window.into(),
+                label: window.into(),
+                default_title: false,
+            })
+            .collect();
+        let bar = Rect::new(0, 0, 60, 1);
+
+        let target = tab_drop_target(&tabs, &hits, bar, "a", 15, 0).unwrap();
+        assert_eq!(target.before_window_id.as_deref(), Some("c"));
+        assert_eq!(target.marker_x, 20);
+
+        let target = tab_drop_target(&tabs, &hits, bar, "c", 4, 0).unwrap();
+        assert_eq!(target.before_window_id.as_deref(), Some("a"));
+        assert_eq!(target.marker_x, 0);
+
+        let target = tab_drop_target(&tabs, &hits, bar, "b", 40, 0).unwrap();
+        assert_eq!(target.before_window_id, None);
+        assert_eq!(target.marker_x, 29);
+
+        assert!(tab_drop_target(&tabs, &hits, bar, "b", 12, 0).is_none());
+        assert!(tab_drop_target(&tabs, &hits, bar, "b", 12, 1).is_none());
+    }
+
+    #[test]
+    fn dragging_a_tab_sends_move_window_and_click_still_focuses() {
+        let (commands, receiver) = flume::unbounded();
+        let (_wake_tx, wake) = flume::bounded(1);
+        let mut model = HostModel {
+            selected: Some("s1".into()),
+            sessions: vec![Session {
+                session_id: "s1".into(),
+                label: "one".into(),
+            }],
+            ..Default::default()
+        };
+        model.views.insert(
+            "s1".into(),
+            ViewResponse {
+                session_id: Some("s1".into()),
+                active_window_id: Some("w1".into()),
+                windows: vec![
+                    Window {
+                        window_id: Some("w1".into()),
+                        label: Some("alpha".into()),
+                        ..Default::default()
+                    },
+                    Window {
+                        window_id: Some("w2".into()),
+                        label: Some("beta".into()),
+                        ..Default::default()
+                    },
+                    Window {
+                        window_id: Some("w3".into()),
+                        label: Some("gamma".into()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        let host = HostConnection {
+            model: Arc::new(Mutex::new(model)),
+            commands,
+            wake,
+        };
+        let settings_path = TempSettings::new();
+        let mut state = TuiState::new(
+            PrefixKey::default(),
+            TuiConfig::default(),
+            Settings::default(),
+            settings_path.0.clone(),
+            vec![HostEntry {
+                label: "test-host".into(),
+                endpoint: "test-endpoint".into(),
+                source: "test",
+            }],
+            "test-endpoint".into(),
+            "test-host".into(),
+        );
+        let snap = capture_snapshot(&host, Rect::new(0, 0, 80, 24), false, false);
+        let mut terminal = Terminal::new(TestBackend::new(80, 1)).unwrap();
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                render_tab_bar(f, &snap, &mut state, area);
+            })
+            .unwrap();
+        assert_eq!(state.last_tab_hits.len(), 3);
+        let hits = state.last_tab_hits.clone();
+        let row = state.last_tab_bar_rect.unwrap().y;
+
+        let start_x = hits[0].rect.x;
+        let end_x = hits[2].rect.right().saturating_sub(1);
+        crate::input::handle_mouse(
+            &host,
+            &snap,
+            &mut state,
+            mouse_event(MouseEventKind::Down(MouseButton::Left), start_x, row),
+        );
+        crate::input::handle_mouse(
+            &host,
+            &snap,
+            &mut state,
+            mouse_event(MouseEventKind::Drag(MouseButton::Left), end_x, row),
+        );
+        crate::input::handle_mouse(
+            &host,
+            &snap,
+            &mut state,
+            mouse_event(MouseEventKind::Up(MouseButton::Left), end_x, row),
+        );
+        match receiver.try_recv() {
+            Ok(HostCommand::LayoutDrop {
+                epoch,
+                operation: LayoutDrop::MoveWindow(operation),
+            }) => {
+                assert_eq!(epoch, snap.server.epoch);
+                assert_eq!(operation.session_id, "s1");
+                assert_eq!(operation.window_id.as_deref(), Some("w1"));
+                assert_eq!(operation.before_window_id, None);
+            }
+            _ => panic!("expected move_window drop"),
+        }
+
+        let click_x = hits[1].rect.x;
+        crate::input::handle_mouse(
+            &host,
+            &snap,
+            &mut state,
+            mouse_event(MouseEventKind::Down(MouseButton::Left), click_x, row),
+        );
+        crate::input::handle_mouse(
+            &host,
+            &snap,
+            &mut state,
+            mouse_event(MouseEventKind::Up(MouseButton::Left), click_x, row),
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(HostCommand::Request { method, payload })
+                if method == "session.focus_window"
+                    && payload["session_id"] == "s1"
+                    && payload["window_id"] == "w2"
+        ));
     }
 
     #[test]
