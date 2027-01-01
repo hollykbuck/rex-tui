@@ -1135,8 +1135,9 @@ pub struct Config {
     /// The ID of the server process, as server.status reports it. A new value means the server
     /// restarted, so send your client.set_script scripts again.
     pub instance_id: String,
-    /// The SHA-256 of the configuration file and the modules it requires while it loads, in
-    /// lowercase hexadecimal. Empty if there's no file or it couldn't be read.
+    /// Identifies the keymap the configuration produced in this load, as a SHA-256 in lowercase
+    /// hexadecimal. A load that produces the same keymap has the same hash. Empty if there's no
+    /// file.
     pub hash: String,
 }
 

@@ -351,6 +351,11 @@ impl Workspace {
             return None;
         }
         let session = host.model.selected.as_deref()?;
+        // Only Rex's own terminals may ask for the clipboard: a plugin is refused even when
+        // the setting is Allow. The view and the pane must agree.
+        if !host.model.is_terminal_creator(session, &key.1) {
+            return None;
+        }
         if host.model.focused() != Some(key.1.as_str())
             || !host.model.block_on_screen(session, &key.1)
         {
@@ -362,7 +367,8 @@ impl Workspace {
         }
         let (control_epoch, stream_epoch, restore_generation) = {
             let model = term.connection.model.lock().expect("terminal model");
-            if !model.connected
+            if !model.terminal_creator
+                || !model.connected
                 || !model.control_connected
                 || model.closed_on_server
                 || !model.owner

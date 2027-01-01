@@ -57,8 +57,8 @@ pub(crate) fn fish_shorten_path(input: &str) -> String {
         && (bytes[2] == b'\\' || bytes[2] == b'/')
     {
         (&trimmed[..2], bytes[2] as char, &trimmed[3..])
-    } else if trimmed.starts_with('/') {
-        ("", '/', &trimmed[1..])
+    } else if let Some(rest) = trimmed.strip_prefix('/') {
+        ("", '/', rest)
     } else {
         return input.to_owned();
     };

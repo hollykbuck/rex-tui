@@ -818,6 +818,9 @@ impl Workspace {
             Command::new(id, G, label, Intent::Pane(target.clone(), action))
                 .enabled(self.pane_verb_available(&target, action))
         };
+        // A plugin block drawn as a terminal has no shell behind it.
+        let shell_only =
+            (!self.is_terminal_pane(&target)).then_some("Works only in a terminal pane");
         // The pane menu's groups in its order, with search and focus, which act on the
         // focused pane, beside the clipboard and the layout.
         let mut rows = vec![
@@ -1007,9 +1010,11 @@ impl Workspace {
                 .section(4),
             pane("pane.download", "Download file…", PaneAction::Download)
                 .keywords("save fetch get file transfer")
+                .blocked_by(shell_only)
                 .section(4),
             pane("pane.insert_path", "Insert path…", PaneAction::InsertPath)
                 .keywords("file folder directory paste")
+                .blocked_by(shell_only)
                 .section(4),
             pane(
                 "pane.go_to_directory",
@@ -1017,6 +1022,7 @@ impl Workspace {
                 PaneAction::GoToDirectory,
             )
             .keywords("cd change folder")
+            .blocked_by(shell_only)
             .section(4),
             pane("pane.clear", "Clear terminal", PaneAction::Clear)
                 .keywords("screen scrollback")

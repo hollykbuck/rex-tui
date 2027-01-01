@@ -7,7 +7,7 @@ use super::{
     term::Term,
     workspace::Workspace,
 };
-use rex_rune::connection::Command;
+use rex_rune::connection::{Command, block_ui::BlockUiExt};
 use rexrs::api::session::Window;
 use rune::Tx;
 
@@ -34,9 +34,19 @@ impl Workspace {
         })
     }
 
+    /// Whether `target` is one of Rex's own terminals. A plugin block drawn as a terminal has
+    /// no shell: nothing to upload to, download from, type a path into or resume.
+    pub(super) fn is_terminal_pane(&self, target: &PaneTarget) -> bool {
+        self.hosts
+            .get(target.host)
+            .is_some_and(|h| h.model.is_terminal_creator(&target.session, &target.block))
+    }
+
     /// Whether a pane menu row can run now: Copy needs a selection, Select all something to
     /// select, Paste, Clear and Reset a live terminal, and Zoom a tab with more than this one
-    /// pane (or a zoomed pane to restore), as the header's button does. Every other row
+    /// pane (or a zoomed pane to restore), as the header's button does. Download, Insert path,
+    /// Go to directory and Program resume need one of Rex's own terminals. Reconnect waits
+    /// while the block is starting or unavailable, as it comes back by itself. Every other row
     /// always can.
     pub fn pane_verb_available(&self, target: &PaneTarget, action: PaneAction) -> bool {
         let term = self.pane_term(target);
@@ -51,7 +61,17 @@ impl Workspace {
                 target.host == self.active
                     && self.model().selected.as_ref() == Some(&target.session)
             }
-            PaneAction::ProgramResume => self.program_resume_menu_detail(target).is_some(),
+            PaneAction::ProgramResume => {
+                self.is_terminal_pane(target) && self.program_resume_menu_detail(target).is_some()
+            }
+            PaneAction::Download | PaneAction::InsertPath | PaneAction::GoToDirectory => {
+                self.is_terminal_pane(target)
+            }
+            PaneAction::Reconnect => self
+                .hosts
+                .get(target.host)
+                .and_then(|h| h.model.view_block(&target.session, &target.block))
+                .is_none_or(BlockUiExt::takes_calls),
             _ => true,
         }
     }

@@ -11,8 +11,7 @@ use super::{
 };
 use rex_rune::{
     connection::{
-        DEFAULT_TAB_LABEL, HostCommand, HumanClose, LayoutDrop, TRANSFER_WINDOW_MIN_API_REVISION,
-        quiet_close::Closing,
+        HostCommand, HumanClose, LayoutDrop, TRANSFER_WINDOW_MIN_API_REVISION, quiet_close::Closing,
     },
     settings::MutedTab,
 };
@@ -700,8 +699,10 @@ impl Workspace {
                     .tab_window(&target)
                     .and_then(|w| w.focused_block_id.clone());
                 let layout = self.new_terminal(target.host);
-                let payload =
-                    json!({"window_label": DEFAULT_TAB_LABEL, "layout": layout, "focus": true});
+                // No `window_label`: a label sent here reads as a chosen name to other Rex
+                // clients, which would then show it instead of the tab's directory or program
+                // (#523).
+                let payload = json!({"layout": layout, "focus": true});
                 self.open_terminal(
                     target.host,
                     "session.new_window",

@@ -18,12 +18,15 @@ use super::{
     workspace::{DividerDrag, Workspace},
 };
 use rex_rune::{
-    connection::Command,
+    connection::{
+        Command,
+        block_ui::{BlockUi, BlockUiExt, availability_detail, is_unavailable},
+    },
     layers, layout,
     settings::{PaneDensity, PaneHeader},
     terminal::selection::Phase as SelectionPhase,
 };
-use rexrs::api::session::Window;
+use rexrs::api::session::{LayerBlock, Window};
 use rune::{Cursor, El, Phase, PointerButton, PointerEvent, Tx, WheelEvent, col, el, row, text};
 use std::borrow::Cow;
 
@@ -115,6 +118,32 @@ enum CardState {
     Focused,
     Target,
     Plain,
+}
+
+fn window_block<'a>(window: &'a Window, block: &str) -> Option<&'a LayerBlock> {
+    window
+        .layers
+        .iter()
+        .flat_map(|layer| &layer.blocks)
+        .find(|b| b.block_id.as_deref() == Some(block))
+}
+
+/// A centered message in a pane that has no terminal grid to draw yet.
+fn pane_message(block: &str, kind: &str, title: &str, detail: Option<String>) -> El {
+    col()
+        .key(format!("{kind}:{block}"))
+        .grow(1.)
+        .center()
+        .gap(4.)
+        .child(text(title).font(ui(13.)).color(rgb(muted())))
+        .children(detail.map(|detail| {
+            text(detail.clone())
+                .font(ui(11.))
+                .color(rgb(muted()))
+                .max_w(360.)
+                .center()
+                .help(detail)
+        }))
 }
 
 /// Return the header, any Retry below it and the horizontal span of its visible controls.
@@ -349,15 +378,10 @@ fn pane_name_in(s: &Workspace, cx: SlotCtx<'_>, window: &Window, block: &str) ->
     if cx.id.is_none() {
         return s.pane_name(block);
     }
-    window
-        .layers
-        .iter()
-        .flat_map(|l| &l.blocks)
-        .find(|b| b.block_id.as_deref() == Some(block))
-        .map_or_else(
-            || "Terminal".into(),
-            |b| super::activity::pane_name(cx.model, b, s.generated_titles()),
-        )
+    window_block(window, block).map_or_else(
+        || "Terminal".into(),
+        |b| super::activity::pane_name(cx.model, b, s.generated_titles()),
+    )
 }
 
 /// The tab's words for this pane alone, at `size`; Done and Bell stay with the tab, which
@@ -408,6 +432,37 @@ fn strip_in(s: &Workspace, cx: SlotCtx<'_>, block: &str, width: f32, m: &Metrics
     if status.live {
         return None;
     }
+    let availability = cx
+        .window
+        .and_then(|window| window_block(window, block))
+        .and_then(|b| b.availability.as_ref());
+    let tone = rgb(palette().warning_on_chip);
+    // The server brings the block back by itself. There is no Retry: a new stream would be
+    // refused, and it would drop one that may still be good.
+    if cx.model.connected
+        && let Some(a) = availability
+    {
+        let (short, reason) = if is_unavailable(a) {
+            ("Unavailable", "Block unavailable · input paused")
+        } else {
+            ("Starting", "Starting block · input paused")
+        };
+        let help = match availability_detail(a) {
+            Some(detail) => format!("{reason} · {detail}"),
+            None => reason.to_owned(),
+        };
+        let words = if width < 360. { short } else { reason };
+        return Some(
+            row().key("strip").center_y().shrink().min_w(0.).child(
+                text(words)
+                    .font(medium(11.5))
+                    .color(tone)
+                    .help(help)
+                    .truncate()
+                    .shrink(),
+            ),
+        );
+    }
     let hidden = t.hidden_rows(m.cell);
     let mut reason = if cx.model.awaits_retry() {
         "Automatic retries paused · input paused"
@@ -428,7 +483,6 @@ fn strip_in(s: &Workspace, cx: SlotCtx<'_>, block: &str, width: f32, m: &Metrics
     } else {
         format!("{reason} · {}", status.status)
     };
-    let tone = rgb(palette().warning_on_chip);
     let retry = row()
         .key(format!("strip-action:{block}"))
         .role("button")
@@ -1103,17 +1157,35 @@ fn pane_card(
                     .children(veil),
             )
         }
-        None => c.child(
-            col().grow(1.).center().child(
-                text(if cx.model.connected {
-                    "Opening terminal…"
+        None => {
+            let block_info = window_block(window, block);
+            let availability = block_info.and_then(|b| b.availability.as_ref());
+            let message = if !cx.model.connected {
+                pane_message(block, "pane-waiting", "Waiting for host…", None)
+            } else if block_info
+                .is_some_and(|b| b.block_ui() == BlockUi::Unsupported && !b.may_be_terminal_ui())
+            {
+                let detail = availability
+                    .and_then(availability_detail)
+                    .unwrap_or_else(|| "Rex Rune can't display this block's interface yet.".into());
+                pane_message(
+                    block,
+                    "pane-unsupported",
+                    "Unsupported interface",
+                    Some(detail),
+                )
+            } else if let Some(a) = availability {
+                let title = if is_unavailable(a) {
+                    "Block unavailable"
                 } else {
-                    "Waiting for host…"
-                })
-                .font(ui(13.))
-                .color(rgb(muted())),
-            ),
-        ),
+                    "Starting block…"
+                };
+                pane_message(block, "pane-availability", title, availability_detail(a))
+            } else {
+                pane_message(block, "pane-opening", "Opening terminal…", None)
+            };
+            c.child(message)
+        }
     };
     // Flat terminal backgrounds cover the card's own paint. Draw the cue over
     // them without adding an inset or changing the grid when focus moves.

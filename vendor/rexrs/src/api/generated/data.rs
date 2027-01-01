@@ -62,6 +62,11 @@ pub struct Connect {
     /// ticket works only on a connection that uses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subprotocol: Option<String>,
+    /// The channel nonce the data connection will have, as a decimal number from 1 to
+    /// 18446744073709551615. Leave it out and the server picks one. A server that passes the stream
+    /// on to a client of its own sends that client's nonce.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_nonce: Option<String>,
 }
 
 impl Connect {
@@ -76,6 +81,7 @@ impl Connect {
             block_id: block_id.into(),
             data_ref_id: data_ref_id.into(),
             subprotocol: Default::default(),
+            channel_nonce: Default::default(),
         }
     }
 
@@ -83,6 +89,14 @@ impl Connect {
     /// ticket works only on a connection that uses it.
     pub fn subprotocol(mut self, value: impl Into<String>) -> Self {
         self.subprotocol = Some(value.into());
+        self
+    }
+
+    /// The channel nonce the data connection will have, as a decimal number from 1 to
+    /// 18446744073709551615. Leave it out and the server picks one. A server that passes the stream
+    /// on to a client of its own sends that client's nonce.
+    pub fn channel_nonce(mut self, value: impl Into<String>) -> Self {
+        self.channel_nonce = Some(value.into());
         self
     }
 }

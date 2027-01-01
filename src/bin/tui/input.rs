@@ -31,8 +31,8 @@ use std::time::{Duration, Instant};
 
 use crate::{
     modals::{
-        ServerAction, TreePickerTarget, execute_tab_menu_action, open_tab_menu,
-        server_panel_items, settings_rows, tree_picker_rows,
+        ServerAction, TreePickerTarget, execute_tab_menu_action, open_tab_menu, server_panel_items,
+        settings_rows, tree_picker_rows,
     },
     render::{activate_sidebar_row, set_sidebar_collapsed},
     snapshot::{Snapshot, pane_content_rect},
@@ -258,16 +258,15 @@ fn handle_settings_key(host: &HostConnection, state: &mut TuiState, key: KeyEven
 
     if let Some(picker) = &mut modal.theme_picker {
         let filtered_len = filtered_theme_entries(picker).len();
-        let preview_at = |picker: &mut crate::theme::ThemePickerState,
-                          state: &mut TuiState,
-                          idx: usize| {
-            picker.list.select(Some(idx));
-            let entry = filtered_theme_entries(picker).get(idx).cloned().cloned();
-            let kind = picker.kind;
-            if let Some(entry) = entry {
-                apply_theme_picker_entry(state, host, kind, &entry);
-            }
-        };
+        let preview_at =
+            |picker: &mut crate::theme::ThemePickerState, state: &mut TuiState, idx: usize| {
+                picker.list.select(Some(idx));
+                let entry = filtered_theme_entries(picker).get(idx).cloned().cloned();
+                let kind = picker.kind;
+                if let Some(entry) = entry {
+                    apply_theme_picker_entry(state, host, kind, &entry);
+                }
+            };
         let _ = preview_at;
 
         match key.code {
@@ -280,7 +279,12 @@ fn handle_settings_key(host: &HostConnection, state: &mut TuiState, key: KeyEven
                 modal.theme_picker = None;
                 state.save_settings();
             }
-            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End => {
+            KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Home
+            | KeyCode::End => {
                 if filtered_len > 0 {
                     let next = match key.code {
                         KeyCode::Up => picker.list.selected().map_or(0, |i| i.saturating_sub(1)),
@@ -288,7 +292,9 @@ fn handle_settings_key(host: &HostConnection, state: &mut TuiState, key: KeyEven
                             .list
                             .selected()
                             .map_or(0, |i| (i + 1).min(filtered_len - 1)),
-                        KeyCode::PageUp => picker.list.selected().map_or(0, |i| i.saturating_sub(8)),
+                        KeyCode::PageUp => {
+                            picker.list.selected().map_or(0, |i| i.saturating_sub(8))
+                        }
                         KeyCode::PageDown => picker
                             .list
                             .selected()
@@ -372,7 +378,11 @@ fn handle_settings_key(host: &HostConnection, state: &mut TuiState, key: KeyEven
     let Some(modal) = &mut state.settings_modal else {
         return;
     };
-    let selected = modal.list.selected().unwrap_or(0).min(row_count.saturating_sub(1));
+    let selected = modal
+        .list
+        .selected()
+        .unwrap_or(0)
+        .min(row_count.saturating_sub(1));
     let setting_id = rows.get(selected).map(|r| r.0);
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') => {
@@ -880,7 +890,8 @@ fn handle_host_switcher_key(
         KeyCode::Enter => {
             if let Some(idx) = switcher.list.selected()
                 && let Some(entry) = switcher.hosts.get(idx).cloned()
-                && canonical_endpoint(&entry.endpoint) != canonical_endpoint(&state.current_endpoint)
+                && canonical_endpoint(&entry.endpoint)
+                    != canonical_endpoint(&state.current_endpoint)
             {
                 state.pending_switch = Some(entry);
             }
@@ -965,7 +976,9 @@ fn handle_host_switcher_key(
                     if switcher.hosts.is_empty() {
                         switcher.list.select(None);
                     } else {
-                        switcher.list.select(Some(idx.min(switcher.hosts.len() - 1)));
+                        switcher
+                            .list
+                            .select(Some(idx.min(switcher.hosts.len() - 1)));
                     }
                     state.copy_notice = Some(format!("Removed host {}", entry.label));
                 }
@@ -1084,12 +1097,7 @@ fn handle_session_picker_key(
     }
 }
 
-fn handle_sidebar_key(
-    host: &HostConnection,
-    snap: &Snapshot,
-    state: &mut TuiState,
-    key: KeyEvent,
-) {
+fn handle_sidebar_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key: KeyEvent) {
     if is_prefix_key(&state.prefix, key) {
         state.prefix_active = true;
         return;
@@ -1146,12 +1154,7 @@ fn handle_sidebar_key(
     }
 }
 
-fn handle_prefix_key(
-    host: &HostConnection,
-    snap: &Snapshot,
-    state: &mut TuiState,
-    key: KeyEvent,
-) {
+fn handle_prefix_key(host: &HostConnection, snap: &Snapshot, state: &mut TuiState, key: KeyEvent) {
     if is_prefix_key(&state.prefix, key) {
         send_key_to_focused(host, snap, key);
         return;
@@ -1323,11 +1326,7 @@ pub(crate) fn split_pane(host: &HostConnection, snap: &Snapshot, direction: &str
     });
 }
 
-pub(crate) fn new_tab_in_session(
-    host: &HostConnection,
-    session: &str,
-    cwd_from: Option<&str>,
-) {
+pub(crate) fn new_tab_in_session(host: &HostConnection, session: &str, cwd_from: Option<&str>) {
     let payload = json!({
         "session_id": session,
         "layout": layout::shell_layout(None, None),
@@ -1805,11 +1804,10 @@ pub(crate) fn handle_mouse(
                         if let Some(row) = state.last_sidebar_rows.get(idx).cloned() {
                             match row.action {
                                 SidebarAction::SelectTab { session, window } => {
-                                    let label = row
-                                        .label
-                                        .trim()
-                                        .split_once(':')
-                                        .map_or_else(|| row.label.trim().to_string(), |(_, r)| r.to_string());
+                                    let label = row.label.trim().split_once(':').map_or_else(
+                                        || row.label.trim().to_string(),
+                                        |(_, r)| r.to_string(),
+                                    );
                                     open_tab_menu(
                                         state,
                                         session,
@@ -1881,6 +1879,7 @@ pub(crate) fn handle_mouse(
         .as_ref()
         .is_some_and(|frame| frame.mouse_tracking);
     let shift = mouse.modifiers.contains(KeyModifiers::SHIFT);
+    let accepts_input = snap.pane_accepts_input(&block_id);
 
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
@@ -1889,6 +1888,9 @@ pub(crate) fn handle_mouse(
                     method: "session.focus_block".into(),
                     payload: json!({"session_id": session, "block_id": block_id}),
                 });
+            }
+            if !accepts_input {
+                return;
             }
             if tracking && !shift {
                 clear_selection(host, snap, state);
@@ -1945,6 +1947,9 @@ pub(crate) fn handle_mouse(
         }
         MouseEventKind::Up(MouseButton::Left) => {}
         MouseEventKind::ScrollUp => {
+            if !accepts_input {
+                return;
+            }
             let command = if tracking {
                 Command::Wheel(json!({
                     "x": cell.0,
@@ -1962,6 +1967,9 @@ pub(crate) fn handle_mouse(
             });
         }
         MouseEventKind::ScrollDown => {
+            if !accepts_input {
+                return;
+            }
             let command = if tracking {
                 Command::Wheel(json!({
                     "x": cell.0,
@@ -1989,6 +1997,9 @@ pub(crate) fn send_key_to_focused(host: &HostConnection, snap: &Snapshot, key: K
     let Some(block) = &snap.focused_block else {
         return;
     };
+    if !snap.pane_accepts_input(block) {
+        return;
+    }
     if let KeyCode::Char(c) = key.code
         && !c.is_ascii()
         && !key
@@ -2034,12 +2045,10 @@ fn crossterm_key_payload(key: KeyEvent) -> Option<serde_json::Value> {
         KeyCode::F(n) => (format!("f{n}"), String::new(), 0u32),
         KeyCode::Char(c) => {
             let name = char_key_name(c)?;
-            let plain = !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER);
-            let text = if plain {
-                c.to_string()
-            } else {
-                String::new()
-            };
+            let plain = !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER);
+            let text = if plain { c.to_string() } else { String::new() };
             (name, text, c.to_ascii_lowercase() as u32)
         }
         _ => return None,
@@ -2131,9 +2140,16 @@ pub(crate) fn copy_to_clipboard_osc52(text: &str) {
 }
 
 pub(crate) fn sync_terminal_chrome(snap: &Snapshot, state: &mut TuiState) {
-    let active_tab = snap.tabs.iter().find(|t| t.active).map(|t| t.label.as_str());
+    let active_tab = snap
+        .tabs
+        .iter()
+        .find(|t| t.active)
+        .map(|t| t.label.as_str());
     let title = match active_tab {
-        Some(tab) => format!("[{}] {} - {}", state.current_host_label, snap.session_label, tab),
+        Some(tab) => format!(
+            "[{}] {} - {}",
+            state.current_host_label, snap.session_label, tab
+        ),
         None => format!("[{}] {}", state.current_host_label, snap.session_label),
     };
     if title != state.last_title {
@@ -2238,7 +2254,11 @@ fn handle_search_edit_key(host: &HostConnection, state: &mut TuiState, key: KeyE
                 command: Command::Search(search.query.clone()),
             });
         }
-        KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+        KeyCode::Char(c)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
             search.query.push(c);
             let _ = host.commands.send(HostCommand::Terminal {
                 session: search.session.clone(),
@@ -2682,25 +2702,21 @@ fn handle_copy_mode_key(
             enter_search(host, snap, state, true);
             return;
         }
-        KeyCode::Char('n') => {
-            if state.search.is_some() {
-                let _ = host.commands.send(HostCommand::Terminal {
-                    session: cm.session.clone(),
-                    block: cm.block.clone(),
-                    command: Command::SearchStep(true),
-                });
-                send_copy_op(host, snap, &mut cm, CopyModeOp::ToMatch);
-            }
+        KeyCode::Char('n') if state.search.is_some() => {
+            let _ = host.commands.send(HostCommand::Terminal {
+                session: cm.session.clone(),
+                block: cm.block.clone(),
+                command: Command::SearchStep(true),
+            });
+            send_copy_op(host, snap, &mut cm, CopyModeOp::ToMatch);
         }
-        KeyCode::Char('N') => {
-            if state.search.is_some() {
-                let _ = host.commands.send(HostCommand::Terminal {
-                    session: cm.session.clone(),
-                    block: cm.block.clone(),
-                    command: Command::SearchStep(false),
-                });
-                send_copy_op(host, snap, &mut cm, CopyModeOp::ToMatch);
-            }
+        KeyCode::Char('N') if state.search.is_some() => {
+            let _ = host.commands.send(HostCommand::Terminal {
+                session: cm.session.clone(),
+                block: cm.block.clone(),
+                command: Command::SearchStep(false),
+            });
+            send_copy_op(host, snap, &mut cm, CopyModeOp::ToMatch);
         }
         _ => {}
     }

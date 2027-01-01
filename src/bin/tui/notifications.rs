@@ -153,7 +153,7 @@ pub(crate) fn render_toasts(
         return;
     }
 
-    let toast_w = area.width.saturating_sub(2).min(44).max(22);
+    let toast_w = area.width.saturating_sub(2).clamp(22, 44);
     let toast_h = 4u16;
     let x = area.right().saturating_sub(toast_w + 1);
     let bottom_margin = if area.height > 6 { 2 } else { 1 };

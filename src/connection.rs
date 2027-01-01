@@ -21,7 +21,9 @@ use std::{
 mod active_tab;
 pub mod activity;
 mod batch;
+pub mod block_ui;
 use batch::{declare_themes, query_activity};
+use block_ui::{BlockUiExt, terminal_request};
 pub mod clipboard;
 pub mod directory;
 pub mod downloads;
@@ -625,6 +627,14 @@ pub struct Model {
     pub control_epoch: u64,
     /// The server closed this terminal's stream permanently (WebSocket close code 4000).
     pub closed_on_server: bool,
+    /// Made by Rex's own terminal creator, set once when the pane starts. False for a plugin
+    /// block that presents a terminal: it never gets clipboard reads, uploads or local echo.
+    pub terminal_creator: bool,
+    /// The view says the block can't take calls or input right now. An open stream is kept
+    /// and nothing is sent until the view says it is back.
+    pub unavailable: bool,
+    /// Told when `unavailable` clears, so a pane without a stream connects at once.
+    pub available_again: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Clone)]
@@ -980,6 +990,30 @@ impl HostModel {
         }
     }
 
+    /// `block` as `session`'s current view describes it.
+    pub fn view_block(&self, session: &str, block: &str) -> Option<&session::LayerBlock> {
+        self.views
+            .get(session)?
+            .windows
+            .iter()
+            .flat_map(|w| &w.layers)
+            .flat_map(|l| &l.blocks)
+            .find(|b| b.block_id.as_deref() == Some(block))
+    }
+
+    /// Whether `block` was made by Rex's own terminal creator. False for a block the view
+    /// does not have.
+    pub fn is_terminal_creator(&self, session: &str, block: &str) -> bool {
+        self.view_block(session, block)
+            .is_some_and(BlockUiExt::is_terminal_creator)
+    }
+
+    /// Whether the view says `block` can't take calls right now.
+    fn holds_calls(&self, session: &str, block: &str) -> bool {
+        self.view_block(session, block)
+            .is_some_and(|b| !b.takes_calls())
+    }
+
     /// Whether this client owns `block` in `session`'s current view.
     fn owns(&self, session: &str, block: &str) -> bool {
         self.views.get(session).is_some_and(|view| {
@@ -992,16 +1026,11 @@ impl HostModel {
         })
     }
 
-    /// Whether Rex applies this client's theme to `block` at once: this client owns it, or
-    /// nobody does.
+    /// Whether Rex applies this client's theme to `block` at once: it takes calls, and this
+    /// client owns it or nobody does.
     fn themable(&self, session: &str, block: &str) -> bool {
-        self.views.get(session).is_some_and(|view| {
-            view.windows
-                .iter()
-                .flat_map(|w| &w.layers)
-                .flat_map(|l| &l.blocks)
-                .find(|b| b.block_id.as_deref() == Some(block))
-                .is_some_and(|b| b.owner.as_deref().is_none_or(|o| o == self.client_id))
+        self.view_block(session, block).is_some_and(|b| {
+            b.takes_calls() && b.owner.as_deref().is_none_or(|o| o == self.client_id)
         })
     }
 
@@ -1623,7 +1652,11 @@ struct ControlState {
     fetch_stale: HashSet<String>,
     /// Last attempted declaration per block, including inconclusive replies.
     themed: HashMap<String, SetTheme>,
+    /// Whether Rex's own terminals take a theme. A plugin's answer says nothing about it.
     theme_set_supported: Option<bool>,
+    /// Blocks the view says are back after they could not take calls. Their size and theme
+    /// are sent again: the program behind them may be a new one.
+    recovered: HashSet<String>,
     // This pool is scoped to the terminal data ref and subprotocol; other sources
     // are filtered out before insertion. It lives only as long as this control socket.
     tickets: HashMap<(String, String), PendingTicket>,
@@ -1715,6 +1748,7 @@ impl ControlState {
         self.status_failed.remove(block);
         self.report_seqs.remove(block);
         self.themed.remove(block);
+        self.recovered.remove(block);
         self.tickets.retain(|(_, b), _| b != block);
         self.ports_seq.remove(block);
         self.ports_reads.cancel_block(block);
@@ -1970,6 +2004,9 @@ struct PaneWorker {
     commands: flume::Sender<DataCommand>,
     task: tokio::task::JoinHandle<()>,
     size: Option<(u16, u16, u16, u16)>,
+    /// Made by the terminal creator, so its standard methods use that creator's full names.
+    /// Plugin terminal-UI blocks answer them through `block.method` instead.
+    terminal_creator: bool,
 }
 impl Drop for PaneWorker {
     fn drop(&mut self) {
@@ -2297,8 +2334,24 @@ async fn request(control: &mut Client, method: &str, mut payload: Value) -> Resu
 }
 
 /// Read on the server, not this machine or an OSC 7 cache. Bound the optional read so a
-/// missing/unsupported process query cannot hold up creation indefinitely.
-async fn shell_dir_of(control: &mut Client, session: &str, block: &str) -> Option<String> {
+/// missing/unsupported process query cannot hold up creation indefinitely. A plugin block has
+/// no shell to ask about, and Rex holds or refuses a call to a block that is down. A block the
+/// view does not have yet, such as one just created, is still asked.
+async fn shell_dir_of(
+    control: &mut Client,
+    shared: &Shared,
+    session: &str,
+    block: &str,
+) -> Option<String> {
+    let has_shell = shared
+        .model
+        .lock()
+        .expect("host model")
+        .view_block(session, block)
+        .is_none_or(|b| b.is_terminal_creator() && b.takes_calls());
+    if !has_shell {
+        return None;
+    }
     let method = format!("{}.process", activity::TERMINAL);
     let args = json!({"session_id":session,"block_id":block,"args":{}});
     let reply = tokio::time::timeout(Duration::from_secs(1), control.call_raw(&method, args));
@@ -2354,17 +2407,18 @@ fn replace_view(
             if old.revision > view.revision {
                 return;
             }
-            let previous: HashSet<_> = view_blocks(old).collect();
-            let current: HashSet<_> = view_blocks(&view).collect();
+            let previous: HashSet<_> = terminal_ui_blocks(old).collect();
+            let current: HashSet<_> = terminal_ui_blocks(&view).collect();
             let gone: Vec<_> = previous.difference(&current).cloned().collect();
-            added = current.difference(&previous).cloned().collect();
+            let previous_ports: HashSet<_> = view_blocks(old).collect();
+            let current_ports: HashSet<_> = view_blocks(&view).collect();
+            added = current_ports.difference(&previous_ports).cloned().collect();
             for block in gone {
                 // A window transferred to another session takes its blocks along: they
                 // left this view but are not closed, so keep what is known about them.
-                if m.views
-                    .iter()
-                    .any(|(other, view)| other != id && view_blocks(view).any(|b| b == block))
-                {
+                if m.views.iter().any(|(other, view)| {
+                    other != id && terminal_ui_blocks(view).any(|b| b == block)
+                }) {
                     continue;
                 }
                 // An undoable close removes the block from the view and ends its stream
@@ -2373,6 +2427,14 @@ fn replace_view(
                 sweep.cancel_block(&block);
                 state.forget_block(&block);
                 m.forget_block(&block);
+            }
+        }
+        for block in view_all_blocks(&view).filter(|b| b.takes_calls()) {
+            if let Some(block) = &block.block_id
+                && m.holds_calls(id, block)
+            {
+                state.themed.remove(block);
+                state.recovered.insert(block.clone());
             }
         }
         state.pending_tab_changes.remove(id);
@@ -2405,8 +2467,13 @@ fn apply_view_to_model(m: &mut HostModel, id: &str, view: session::ViewResponse)
         .flat_map(|l| &l.blocks)
     {
         if let Some(connection) = block.block_id.as_ref().and_then(|id| m.terminals.get(id)) {
-            connection.model.lock().expect("terminal model").owner =
-                block.owner.as_deref() == Some(&m.client_id);
+            let mut pane = connection.model.lock().expect("terminal model");
+            pane.owner = block.owner.as_deref() == Some(&m.client_id);
+            let unavailable = !block.takes_calls();
+            if pane.unavailable && !unavailable {
+                pane.available_again.notify_one();
+            }
+            pane.unavailable = unavailable;
         }
     }
     m.views.insert(id.into(), view);
@@ -2554,7 +2621,7 @@ async fn list_within(
             let blocks: Vec<String> = m
                 .views
                 .remove(&id)
-                .map(|view| view_blocks(&view).collect())
+                .map(|view| terminal_ui_blocks(&view).collect())
                 .unwrap_or_default();
             for block in &blocks {
                 m.forget_block(block);
@@ -2597,7 +2664,7 @@ fn reconcile(
                         .iter()
                         .flat_map(|w| &w.layers)
                         .flat_map(|l| &l.blocks)
-                        .any(|b| b.block_id.as_ref() == Some(id))
+                        .any(|b| b.block_id.as_ref() == Some(id) && b.may_be_terminal_ui())
                 })
         })
         .map(|(id, _)| id.clone())
@@ -2621,7 +2688,7 @@ fn reconcile(
                 let Some(id) = &block.block_id else {
                     continue;
                 };
-                if block.creator_name.as_deref() != Some("com.superlogical.terminal") {
+                if !block.may_be_terminal_ui() {
                     continue;
                 }
                 if !crate::layout::block_visible(window, layer, id) {
@@ -2662,6 +2729,10 @@ fn reconcile(
             }
             None => {}
         }
+        // Nothing to connect to until the block is back; the pane says why meanwhile.
+        if !block.takes_calls() {
+            continue;
+        }
         let state = Arc::new(Mutex::new(Model {
             rtt: model.rtt.clone(),
             status: "Restoring terminal…".into(),
@@ -2670,6 +2741,7 @@ fn reconcile(
             owner: block.owner.as_deref() == Some(&model.client_id),
             control_connected: model.connected,
             control_epoch: model.connection_epoch,
+            terminal_creator: block.is_terminal_creator(),
             ..Default::default()
         }));
         let (wake, receiver) = flume::bounded(1);
@@ -2703,6 +2775,7 @@ fn reconcile(
                 commands,
                 task,
                 size: None,
+                terminal_creator: block.is_terminal_creator(),
             },
         );
     }
@@ -2851,12 +2924,30 @@ fn next_slot_attach(m: &HostModel, state: &ControlState) -> Option<String> {
         .cloned()
 }
 
+/// Blocks made by the terminal creator. Their methods and events carry terminal-only
+/// features (activity, ports, Program Resume, clipboard copies, titles), so those features
+/// keep this narrower list while terminal rendering uses [`terminal_ui_blocks`].
 fn view_blocks(view: &session::ViewResponse) -> impl Iterator<Item = String> + '_ {
     view.windows
         .iter()
         .flat_map(|w| &w.layers)
         .flat_map(|l| &l.blocks)
         .filter(|b| b.creator_name.as_deref() == Some(activity::TERMINAL))
+        .filter_map(|b| b.block_id.clone())
+}
+
+fn view_all_blocks(view: &session::ViewResponse) -> impl Iterator<Item = &session::LayerBlock> {
+    view.windows
+        .iter()
+        .flat_map(|w| &w.layers)
+        .flat_map(|l| &l.blocks)
+}
+
+/// Every block in the view a pane may hold a terminal for, including plugin blocks and those
+/// that are down.
+fn terminal_ui_blocks(view: &session::ViewResponse) -> impl Iterator<Item = String> + '_ {
+    view_all_blocks(view)
+        .filter(|b| b.may_be_terminal_ui())
         .filter_map(|b| b.block_id.clone())
 }
 
@@ -2880,7 +2971,7 @@ fn remove_session(
         m.sessions.retain(|s| s.session_id != id);
         m.background_views.remove(id);
         if let Some(view) = m.views.remove(id) {
-            for block in view_blocks(&view) {
+            for block in terminal_ui_blocks(&view) {
                 m.forget_block(&block);
                 forgotten.push(block);
             }
@@ -3106,7 +3197,7 @@ async fn handle_event(
                         let blocks: Vec<String> = m
                             .views
                             .get(id)
-                            .map(|v| view_blocks(v).collect())
+                            .map(|v| terminal_ui_blocks(v).collect())
                             .unwrap_or_default();
                         (has_view || m.selected.as_deref() == Some(id), blocks)
                     };
@@ -3122,7 +3213,7 @@ async fn handle_event(
                                     .expect("host model")
                                     .views
                                     .get(id)
-                                    .map(|v| view_blocks(v).collect())
+                                    .map(|v| terminal_ui_blocks(v).collect())
                                     .unwrap_or_default();
                                 forget.extend(new_blocks);
                             }
@@ -3235,6 +3326,20 @@ async fn handle_event(
                     m.forget_block(block);
                 });
             }
+            if let Some(id) = event.session_id.as_deref()
+                && shared
+                    .model
+                    .lock()
+                    .expect("host model")
+                    .views
+                    .contains_key(id)
+            {
+                refresh_for_event(control, shared, state, sweep, id).await?;
+            }
+        }
+        // A plugin went down or came back. A block that is back may list other interfaces,
+        // which the event leaves out, so the view is read again.
+        "block_availability_changed" => {
             if let Some(id) = event.session_id.as_deref()
                 && shared
                     .model
@@ -3695,7 +3800,8 @@ async fn run_host(
                 }
             }
             reconcile(&endpoint, shared, &sender, &mut workers, &state, false);
-            replay_sizes(&mut control, shared, &mut workers).await?;
+            replay_sizes(&mut control, shared, &mut workers, None).await?;
+            state.recovered.clear();
             reconcile(&endpoint, shared, &sender, &mut workers, &state, false);
             declare_themes(&mut control, shared, &mut state, &workers, theme.as_ref(), &mut deferred_events).await?;
             query_activity(&mut control, shared, &mut state, &mut deferred_events).await?;
@@ -3725,6 +3831,10 @@ async fn run_host(
                     pairing_change.poll(&mut control, &mut server_reads, shared).await?;
                 }
                 if metadata_due && !exclusive && inputs.in_flight() == 0 {
+                    if !state.recovered.is_empty() {
+                        let recovered = std::mem::take(&mut state.recovered);
+                        replay_sizes(&mut control, shared, &mut workers, Some(&recovered)).await?;
+                    }
                     declare_themes(&mut control, shared, &mut state, &workers, theme.as_ref(), &mut deferred_events).await?;
                     query_activity(&mut control, shared, &mut state, &mut deferred_events).await?;
                     metadata_due = false;
@@ -4998,6 +5108,14 @@ async fn upload(
         return Ok(());
     }
     anyhow::ensure!(
+        shared
+            .model
+            .lock()
+            .expect("host model")
+            .is_terminal_creator(session, block),
+        "this pane is not a terminal"
+    );
+    anyhow::ensure!(
         control.welcome().api_revision >= upload::MIN_API_REVISION,
         "this host's Rex server is too old to receive files; update Rex there"
     );
@@ -5866,7 +5984,7 @@ async fn handle_command(
                 .as_str()
                 .context("new terminal session")?
                 .to_owned();
-            if let Some(dir) = shell_dir_of(control, &session, &cwd_from).await {
+            if let Some(dir) = shell_dir_of(control, shared, &session, &cwd_from).await {
                 crate::layout::with_cwd(&mut payload["layout"], &dir);
             }
             let chosen = tab_choice(shared, &method, &payload);
@@ -5892,6 +6010,16 @@ async fn handle_command(
                     .is_some_and(|worker| worker.session == session)
             {
                 let _ = reply.send(Err("Terminal is no longer visible".into()));
+                return Ok(CommandEffect::None);
+            }
+            // The pane waits for the view to say the block is back.
+            if shared
+                .model
+                .lock()
+                .expect("host model")
+                .holds_calls(&session, &block)
+            {
+                let _ = reply.send(Err("Block is unavailable".into()));
                 return Ok(CommandEffect::None);
             }
             state.prune(&shared.model.lock().expect("host model"));
@@ -5929,6 +6057,29 @@ async fn handle_command(
                 }
                 command => (command, None),
             };
+            // A call to a block that is down fails or waits, and Reconnect would drop a stream
+            // that may still be good. The last size is kept for when it is back.
+            if shared
+                .model
+                .lock()
+                .expect("host model")
+                .holds_calls(&session, &block)
+            {
+                match command {
+                    Command::Resize(cols, rows, w, h) => {
+                        worker.size = Some((cols, rows, w, h));
+                        return Ok(CommandEffect::None);
+                    }
+                    Command::Selection(_)
+                    | Command::CopyMode(_)
+                    | Command::Scroll(_)
+                    | Command::Search(_)
+                    | Command::SearchStep(_)
+                    | Command::PromptStep(_)
+                    | Command::CursorStyle(_) => {}
+                    _ => return Ok(CommandEffect::None),
+                }
+            }
             match command {
                 Command::Selection(input) => {
                     let _ = worker.commands.send(DataCommand::Selection(input));
@@ -5940,7 +6091,14 @@ async fn handle_command(
                 }
                 Command::Resize(cols, rows, w, h) => {
                     worker.size = Some((cols, rows, w, h));
-                    resize(control, &session, &block, cols, rows, w, h).await?;
+                    resize(
+                        control,
+                        &session,
+                        &block,
+                        (cols, rows, w, h),
+                        worker.terminal_creator,
+                    )
+                    .await?;
                     if let Some(receipt) = receipt {
                         receipt.complete();
                     }
@@ -5973,16 +6131,18 @@ async fn handle_command(
                 // Neither is input: the block is not claimed. A refusal becomes the host's
                 // notice and a transport failure reconnects; either way it is not sent again.
                 verb @ (Command::Reset | Command::Clear) => {
-                    let method = match verb {
-                        Command::Reset => "com.superlogical.terminal.reset",
-                        _ => "com.superlogical.terminal.clear",
+                    let short = match verb {
+                        Command::Reset => "reset",
+                        _ => "clear",
                     };
-                    request(
-                        control,
-                        method,
-                        json!({"session_id":session,"block_id":block,"args":{}}),
-                    )
-                    .await?;
+                    let (method, payload) = terminal_request(
+                        &session,
+                        &block,
+                        short,
+                        json!({}),
+                        worker.terminal_creator,
+                    );
+                    request(control, &method, payload).await?;
                     if let Some(receipt) = receipt {
                         receipt.complete();
                     }
@@ -5990,8 +6150,10 @@ async fn handle_command(
                     let _ = worker.commands.send(DataCommand::Bottom);
                 }
                 Command::ClipboardReply { auth, payload } => {
+                    // Clipboard text goes only to Rex's own terminals, never to a plugin.
+                    let terminal_creator = worker.terminal_creator;
                     let still_authorized = || {
-                        if !auth.authorized.load(Ordering::Acquire) {
+                        if !terminal_creator || !auth.authorized.load(Ordering::Acquire) {
                             return false;
                         }
                         let m = shared.model.lock().expect("host model");
@@ -6013,8 +6175,10 @@ async fn handle_command(
                                     return false;
                                 }
                                 let pane = connection.model.lock().expect("terminal model");
-                                pane.connected
+                                pane.terminal_creator
+                                    && pane.connected
                                     && pane.control_connected
+                                    && !pane.unavailable
                                     && pane.control_epoch == auth.control_epoch
                                     && pane.stream_epoch == auth.stream_epoch
                                     && pane.restore_generation == auth.restore_generation
@@ -6201,25 +6365,36 @@ fn new_block_theme<'a>(shared: &Shared, theme: Option<&'a SetTheme>) -> Option<&
 /// Send each pane's last size again after reconnecting, only where this client still owns the
 /// block, as a pane only resizes while it is the owner. A block that closed or changed owner
 /// while disconnected is refused by the server: its size is forgotten and the rest go on. Only
-/// a transport failure ends the connection.
+/// a transport failure ends the connection. A block that is down keeps its size for when it is
+/// back; `only` names blocks that just came back.
 async fn replay_sizes(
     control: &mut Client,
     shared: &Shared,
     workers: &mut HashMap<String, PaneWorker>,
+    only: Option<&HashSet<String>>,
 ) -> Result<()> {
     for (block, worker) in workers.iter_mut() {
         let Some((cols, rows, w, h)) = worker.size else {
             continue;
         };
-        if !shared
-            .model
-            .lock()
-            .expect("host model")
-            .owns(&worker.session, block)
-        {
+        if only.is_some_and(|only| !only.contains(block)) {
             continue;
         }
-        match resize(control, &worker.session, block, cols, rows, w, h).await {
+        {
+            let m = shared.model.lock().expect("host model");
+            if !m.owns(&worker.session, block) || m.holds_calls(&worker.session, block) {
+                continue;
+            }
+        }
+        match resize(
+            control,
+            &worker.session,
+            block,
+            (cols, rows, w, h),
+            worker.terminal_creator,
+        )
+        .await
+        {
             Ok(()) => {}
             Err(error)
                 if matches!(
@@ -6239,12 +6414,12 @@ async fn resize(
     control: &mut Client,
     session: &str,
     block: &str,
-    cols: u16,
-    rows: u16,
-    w: u16,
-    h: u16,
+    (cols, rows, w, h): (u16, u16, u16, u16),
+    terminal_creator: bool,
 ) -> Result<()> {
-    request(control, "com.superlogical.terminal.resize", json!({"session_id":session,"block_id":block,"args":{"columns":cols,"rows":rows,"cell_width_px":w,"cell_height_px":h}})).await?;
+    let args = json!({"columns":cols,"rows":rows,"cell_width_px":w,"cell_height_px":h});
+    let (method, payload) = terminal_request(session, block, "resize", args, terminal_creator);
+    request(control, &method, payload).await?;
     Ok(())
 }
 
@@ -6277,7 +6452,10 @@ async fn run_data(
     commands: flume::Receiver<DataCommand>,
     shared: PaneShared,
 ) {
-    let rtt = shared.model.lock().expect("terminal model").rtt.clone();
+    let (rtt, terminal_creator, available_again) = {
+        let m = shared.model.lock().expect("terminal model");
+        (m.rtt.clone(), m.terminal_creator, m.available_again.clone())
+    };
     let mut welcome: Option<wire::Welcome> = None;
     let mut stream: Option<TerminalStream> = None;
     let mut selection = None;
@@ -6385,7 +6563,8 @@ async fn run_data(
                                 break;
                             }
                         }
-                        if let Some(query) = stream.take_osc52_query()
+                        // A plugin's query is taken and dropped here, whatever the setting says.
+                        if let Some(query) = stream.take_osc52_query().filter(|_| terminal_creator)
                             && visible
                         {
                             let live = shared.model.lock().expect("terminal model").connected;
@@ -6661,7 +6840,20 @@ async fn run_data(
                     return;
                 }
                 shared.status(format!("Reconnecting · {error:#}"), false);
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                // A block that is down gets no attempts, and one that is back gets the next
+                // at once. The view that says so clears the flag before it wakes this pane,
+                // so the wake is never missed.
+                let down = || shared.model.lock().expect("terminal model").unavailable;
+                if down() {
+                    while down() {
+                        available_again.notified().await;
+                    }
+                } else {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                        _ = available_again.notified() => {}
+                    }
+                }
             }
         }
     }

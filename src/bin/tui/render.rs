@@ -1,10 +1,10 @@
 //! Frame rendering, VT cell drawing, status bar, and Explorer sidebar.
 use ghostty_vt::style::Underline;
 use ratatui::{
-    layout::Rect,
+    layout::{Alignment, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, Paragraph},
+    widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
 };
 use rex_rune::{
     connection::{HostCommand, HostConnection},
@@ -19,7 +19,7 @@ use crate::{
         render_session_picker, render_settings_modal, render_tab_menu, settings_rows,
     },
     notifications::render_toasts,
-    snapshot::{Snapshot, TabIndicator},
+    snapshot::{PaneBanner, Snapshot, TabIndicator},
     state::{SidebarAction, SidebarRow, TabHit, TuiState},
     theme::rgb_color,
     ui::{centered_rect, format_status_endpoint},
@@ -104,6 +104,71 @@ pub(crate) fn tab_indicator_suffix(indicator: TabIndicator) -> String {
     }
 }
 
+/// Draw a one-line availability banner over an already-open stream frame.
+fn render_pane_banner(
+    f: &mut ratatui::Frame<'_>,
+    banner: &PaneBanner,
+    area: Rect,
+    theme: &crate::theme::TuiTheme,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let rect = Rect::new(area.x, area.y, area.width, 1);
+    f.render_widget(Clear, rect);
+    let line = Line::from(Span::styled(
+        format!(" {} ", banner.line()),
+        Style::default()
+            .fg(theme.warning)
+            .bg(theme.ground)
+            .add_modifier(Modifier::BOLD),
+    ));
+    f.render_widget(
+        Paragraph::new(line)
+            .alignment(Alignment::Center)
+            .style(Style::default().bg(theme.ground)),
+        rect,
+    );
+}
+
+/// Draw the centered placeholder for a pane that has no stream yet.
+fn render_pane_message(
+    f: &mut ratatui::Frame<'_>,
+    banner: &PaneBanner,
+    area: Rect,
+    theme: &crate::theme::TuiTheme,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let mut lines = vec![Line::from(Span::styled(
+        banner.title().to_owned(),
+        Style::default()
+            .fg(theme.warning)
+            .add_modifier(Modifier::BOLD),
+    ))];
+    if let Some(detail) = banner.detail() {
+        lines.push(Line::from(Span::styled(
+            detail.to_owned(),
+            Style::default().fg(theme.muted),
+        )));
+    }
+    let height = (lines.len() as u16).min(area.height).max(1);
+    let rect = Rect::new(
+        area.x,
+        area.y + area.height.saturating_sub(height) / 2,
+        area.width,
+        height,
+    );
+    f.render_widget(
+        Paragraph::new(lines)
+            .alignment(Alignment::Center)
+            .wrap(Wrap { trim: false })
+            .style(Style::default().fg(theme.muted)),
+        rect,
+    );
+}
+
 pub(crate) fn render(
     f: &mut ratatui::Frame<'_>,
     snap: &Snapshot,
@@ -146,8 +211,16 @@ pub(crate) fn render(
             };
 
             if let Some(frame) = &pane.frame {
-                let show_cursor = pane.focused && !state.has_overlay() && !state.sidebar_focused;
+                let show_cursor = pane.focused
+                    && pane.accepts_input()
+                    && !state.has_overlay()
+                    && !state.sidebar_focused;
                 render_vt_frame(f, frame, content, show_cursor);
+                if let Some(banner) = &pane.banner {
+                    render_pane_banner(f, banner, content, &state.theme);
+                }
+            } else if let Some(banner) = &pane.banner {
+                render_pane_message(f, banner, content, &state.theme);
             } else {
                 let loading = Paragraph::new("Attaching terminal stream...")
                     .style(Style::default().fg(state.theme.muted));
@@ -466,8 +539,7 @@ fn render_status_bar(
                 .fg(state.theme.muted)
                 .bg(state.theme.sidebar)
         };
-        let eff_ind = if !show_in_tabs
-            || (tab.indicator == TabIndicator::Working && !show_working)
+        let eff_ind = if !show_in_tabs || (tab.indicator == TabIndicator::Working && !show_working)
         {
             TabIndicator::None
         } else {
@@ -558,8 +630,7 @@ pub(crate) fn build_sidebar_rows(snap: &Snapshot, state: &TuiState) -> Vec<Sideb
         if host_expanded {
             for sess in &snap.sessions {
                 let is_active_sess = snap.session_id.as_deref() == Some(sess.id.as_str());
-                let sess_expanded =
-                    is_active_sess && !state.collapsed_sessions.contains(&sess.id);
+                let sess_expanded = is_active_sess && !state.collapsed_sessions.contains(&sess.id);
                 let sess_prefix = if sess_expanded { "▾" } else { "▸" };
                 rows.push(SidebarRow {
                     label: format!("  {sess_prefix} {}", sess.label),
@@ -813,7 +884,81 @@ fn render_display_panes(
 
 #[cfg(test)]
 mod tests {
-    use super::{format_tab_program_tag, is_agent_program};
+    use super::{
+        format_tab_program_tag, is_agent_program, render_pane_banner, render_pane_message,
+    };
+    use crate::{snapshot::PaneBanner, theme::TuiTheme};
+    use ratatui::{Terminal, backend::TestBackend};
+    use rex_rune::chrome_theme::ChromeTheme;
+
+    fn screen_text(terminal: &Terminal<TestBackend>) -> String {
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn pane_banners_render_availability_and_unsupported_states() {
+        let theme = TuiTheme::from_chrome(&ChromeTheme::default());
+
+        let mut terminal = Terminal::new(TestBackend::new(48, 5)).unwrap();
+        let unavailable = PaneBanner::Unavailable {
+            detail: Some("plugin crashed".into()),
+        };
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                render_pane_message(f, &unavailable, area, &theme);
+            })
+            .unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("Block unavailable"), "{text:?}");
+        assert!(text.contains("plugin crashed"), "{text:?}");
+
+        let mut terminal = Terminal::new(TestBackend::new(48, 5)).unwrap();
+        let starting = PaneBanner::Starting {
+            detail: Some("opening vault".into()),
+        };
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                render_pane_message(f, &starting, area, &theme);
+            })
+            .unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("Starting block…"), "{text:?}");
+        assert!(text.contains("opening vault"), "{text:?}");
+
+        let mut terminal = Terminal::new(TestBackend::new(48, 5)).unwrap();
+        let unsupported = PaneBanner::Unsupported {
+            detail: "Rex Rune can't display this block's interface yet.".into(),
+        };
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                render_pane_message(f, &unsupported, area, &theme);
+            })
+            .unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("Unsupported interface"), "{text:?}");
+
+        let mut terminal = Terminal::new(TestBackend::new(64, 2)).unwrap();
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                render_pane_banner(f, &unavailable, area, &theme);
+            })
+            .unwrap();
+        let text = screen_text(&terminal);
+        assert!(
+            text.contains("Block unavailable · plugin crashed"),
+            "{text:?}"
+        );
+    }
 
     #[test]
     fn tab_program_tag_hides_shells_in_tabbar_and_dedups_matching_labels() {

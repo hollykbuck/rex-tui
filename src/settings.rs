@@ -1847,8 +1847,9 @@ mod tests {
 
     #[test]
     fn paused_retries_default_to_off_and_only_apply_to_ssh_hosts() {
+        // This branch persists `collapsed`, unlike the upstream base of the test.
         let original = serde_json::json!({
-            "label": "touch", "endpoint": "ssh://me@touch.example"
+            "label": "touch", "endpoint": "ssh://me@touch.example", "collapsed": false
         });
         let mut host: Host = serde_json::from_value(original.clone()).unwrap();
         assert!(!host.pause_retries && !host.pauses_retries());

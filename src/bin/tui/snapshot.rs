@@ -4,6 +4,7 @@ use rex_rune::{
     connection::{
         Command, DEFAULT_TAB_LABEL, HostCommand, HostConnection, HostModel,
         activity::{DesktopNotice, ProgramState, TerminalProgress},
+        block_ui::{BlockUi, BlockUiExt, availability_detail, is_unavailable},
         hosts::SharedHostState,
         server_info::ServerInfo,
     },
@@ -18,6 +19,42 @@ use crate::{
     ui::{fish_shorten_path, qr_half_block_lines},
 };
 
+/// What a pane's block says about whether it can be drawn and take input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PaneBanner {
+    /// The block presents an interface this client does not render.
+    Unsupported { detail: String },
+    /// Rex is still starting the block; calls and input are held by the server.
+    Starting { detail: Option<String> },
+    /// The block is down, for example because its plugin crashed.
+    Unavailable { detail: Option<String> },
+}
+
+impl PaneBanner {
+    pub(crate) fn title(&self) -> &'static str {
+        match self {
+            Self::Unsupported { .. } => "Unsupported interface",
+            Self::Starting { .. } => "Starting block…",
+            Self::Unavailable { .. } => "Block unavailable",
+        }
+    }
+
+    pub(crate) fn detail(&self) -> Option<&str> {
+        match self {
+            Self::Unsupported { detail } => Some(detail),
+            Self::Starting { detail } | Self::Unavailable { detail } => detail.as_deref(),
+        }
+    }
+
+    /// One line for a banner over an existing stream frame.
+    pub(crate) fn line(&self) -> String {
+        match self.detail() {
+            Some(detail) => format!("{} · {detail}", self.title()),
+            None => self.title().to_owned(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct PaneView {
     pub(crate) block_id: String,
@@ -27,6 +64,46 @@ pub(crate) struct PaneView {
     pub(crate) frame: Option<Arc<Frame>>,
     pub(crate) restore_generation: u64,
     pub(crate) copy_ended_epoch: u64,
+    /// Availability or interface state of the block, when it is not a live terminal.
+    pub(crate) banner: Option<PaneBanner>,
+}
+
+impl PaneView {
+    /// Whether the pane accepts terminal input and owns a size right now.
+    pub(crate) fn accepts_input(&self) -> bool {
+        self.banner.is_none()
+    }
+}
+
+fn window_block<'a>(
+    window: &'a rexrs::api::session::Window,
+    block: &str,
+) -> Option<&'a rexrs::api::session::LayerBlock> {
+    window
+        .layers
+        .iter()
+        .flat_map(|layer| &layer.blocks)
+        .find(|b| b.block_id.as_deref() == Some(block))
+}
+
+/// Classify a block for the pane it is drawn in, or `None` for an ordinary terminal.
+pub(crate) fn pane_banner(window: &rexrs::api::session::Window, block: &str) -> Option<PaneBanner> {
+    let b = window_block(window, block)?;
+    if b.block_ui() == BlockUi::Unsupported && !b.may_be_terminal_ui() {
+        let detail = b
+            .availability
+            .as_ref()
+            .and_then(availability_detail)
+            .unwrap_or_else(|| "Rex Rune can't display this block's interface yet.".into());
+        return Some(PaneBanner::Unsupported { detail });
+    }
+    let availability = b.availability.as_ref()?;
+    let detail = availability_detail(availability);
+    if is_unavailable(availability) {
+        Some(PaneBanner::Unavailable { detail })
+    } else {
+        Some(PaneBanner::Starting { detail })
+    }
 }
 
 pub(crate) struct SessionSummary {
@@ -113,6 +190,16 @@ pub(crate) struct Snapshot {
     pub(crate) notices: Vec<DesktopNotice>,
     pub(crate) bells: Vec<(String, String)>,
     pub(crate) picker_sessions: Vec<PickerSessionEntry>,
+}
+
+impl Snapshot {
+    /// Whether the pane `block` takes terminal input and owns a size right now.
+    pub(crate) fn pane_accepts_input(&self, block: &str) -> bool {
+        self.panes
+            .iter()
+            .find(|p| p.block_id == block)
+            .is_none_or(PaneView::accepts_input)
+    }
 }
 
 pub(crate) fn capture_snapshot(
@@ -229,6 +316,7 @@ pub(crate) fn capture_snapshot(
         let multi = placements.len() > 1;
         for placement in placements {
             let rect = normalized_to_rect(placement.rect, body);
+            let banner = pane_banner(window, &placement.block);
             let is_focused = focused_block.as_deref() == Some(placement.block.as_str());
             if focused_block.is_none() && is_focused {
                 focused_block = Some(placement.block.clone());
@@ -262,6 +350,7 @@ pub(crate) fn capture_snapshot(
                 frame,
                 restore_generation,
                 copy_ended_epoch,
+                banner,
             });
         }
         if focused_block.is_none() {
@@ -286,9 +375,7 @@ pub(crate) fn capture_snapshot(
             .iter()
             .map(|s| {
                 let is_active_sess = session_id.as_deref() == Some(s.session_id.as_str());
-                let sess_active_win = model
-                    .active_window_id(&s.session_id)
-                    .map(str::to_owned);
+                let sess_active_win = model.active_window_id(&s.session_id).map(str::to_owned);
                 let tabs: Vec<PickerTabEntry> = model
                     .views
                     .get(&s.session_id)
@@ -309,9 +396,14 @@ pub(crate) fn capture_snapshot(
                                         let focused = w.focused_block_id.as_deref()
                                             == Some(placement.block.as_str());
                                         let program = block_program(&model, &placement.block);
-                                        let frame = model.terminals.get(&placement.block).and_then(
-                                            |c| c.model.lock().expect("terminal model").frame.clone(),
-                                        );
+                                        let frame =
+                                            model.terminals.get(&placement.block).and_then(|c| {
+                                                c.model
+                                                    .lock()
+                                                    .expect("terminal model")
+                                                    .frame
+                                                    .clone()
+                                            });
                                         PickerPaneEntry {
                                             block_id: placement.block,
                                             rect: placement.rect,
@@ -421,6 +513,12 @@ pub(crate) fn sync_pane_sizes(
         return;
     };
     for pane in panes {
+        if !pane.accepts_input() {
+            // No size is claimed while a block is starting, down or unsupported. Forget the
+            // cached size so it is sent once the block comes back.
+            last_sizes.remove(&pane.block_id);
+            continue;
+        }
         let content = pane_content_rect(pane, multi);
         let size = (content.width.max(1), content.height.max(1));
         if last_sizes.get(&pane.block_id) != Some(&size) {
@@ -475,7 +573,10 @@ pub(crate) fn compute_layout(
 
 pub(crate) fn tab_indicator(
     window: &rexrs::api::session::Window,
-    activity: &HashMap<String, std::collections::BTreeMap<String, rex_rune::connection::activity::StatusRecord>>,
+    activity: &HashMap<
+        String,
+        std::collections::BTreeMap<String, rex_rune::connection::activity::StatusRecord>,
+    >,
     progress: &HashMap<String, TerminalProgress>,
 ) -> TabIndicator {
     let (placements, _) = layout::placements(window, None);
@@ -492,13 +593,13 @@ pub(crate) fn tab_indicator(
                     ProgramState::Error => 3,
                     ProgramState::Blocked => 4,
                 };
-                if best_prog.map_or(true, |cur| rank(rec.state) > rank(cur)) {
+                if best_prog.is_none_or(|cur| rank(rec.state) > rank(cur)) {
                     best_prog = Some(rec.state);
                 }
             }
         }
         if let Some(&prog) = progress.get(&placement.block)
-            && best_progress.map_or(true, |cur| prog.rank() > cur.rank())
+            && best_progress.is_none_or(|cur| prog.rank() > cur.rank())
         {
             best_progress = Some(prog);
         }
@@ -562,12 +663,12 @@ pub(crate) fn normalize_program_name(raw: &str) -> Option<String> {
         .rsplit(['/', '\\'])
         .find(|s| !s.is_empty())
         .unwrap_or(trimmed);
-    let stripped = if basename.len() > 4 && basename[basename.len() - 4..].eq_ignore_ascii_case(".exe")
-    {
-        &basename[..basename.len() - 4]
-    } else {
-        basename
-    };
+    let stripped =
+        if basename.len() > 4 && basename[basename.len() - 4..].eq_ignore_ascii_case(".exe") {
+            &basename[..basename.len() - 4]
+        } else {
+            basename
+        };
     let clean = stripped.trim();
     (!clean.is_empty()).then(|| clean.to_owned())
 }
@@ -603,7 +704,10 @@ fn tab_display_label(
     generated: bool,
 ) -> String {
     if !is_default_tab_label(window) {
-        return window.label.clone().unwrap_or_else(|| format!("tab {}", idx + 1));
+        return window
+            .label
+            .clone()
+            .unwrap_or_else(|| format!("tab {}", idx + 1));
     }
     let focused = focused_block_id_of(window);
     if let Some(title) = focused.and_then(|b| model.shown_title(b, generated)) {
@@ -614,7 +718,78 @@ fn tab_display_label(
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_program_name;
+    use super::{PaneBanner, PaneView, normalize_program_name, pane_banner, sync_pane_sizes};
+    use ratatui::layout::Rect;
+    use rex_rune::connection::{Command, HostCommand, HostConnection, HostModel, activity};
+    use rexrs::api::session::{Availability, Layer, LayerBlock, ViewLayoutNode, Window};
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+    };
+
+    fn window_with(block: LayerBlock) -> Window {
+        Window {
+            window_id: Some("w".to_owned()),
+            focused_block_id: Some("block:b".to_owned()),
+            layers: vec![Layer {
+                kind: "tiled".to_owned(),
+                layout: Some(ViewLayoutNode {
+                    block_id: Some("block:b".to_owned()),
+                    ..Default::default()
+                }),
+                blocks: vec![block],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn layer_block(creator: &str, ui: &[&str], availability: Option<Availability>) -> LayerBlock {
+        LayerBlock {
+            block_id: Some("block:b".to_owned()),
+            creator_name: Some(creator.to_owned()),
+            ui: ui.iter().map(|kind| (*kind).to_owned()).collect(),
+            availability,
+            ..Default::default()
+        }
+    }
+
+    fn availability(state: &str, reason: &str, message: Option<&str>) -> Availability {
+        Availability {
+            state: state.to_owned(),
+            reason: reason.to_owned(),
+            message: message.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    fn pane(block: &str, rect: Rect, banner: Option<PaneBanner>) -> PaneView {
+        PaneView {
+            block_id: block.to_owned(),
+            rect,
+            focused: true,
+            frame: None,
+            restore_generation: 0,
+            copy_ended_epoch: 0,
+            banner,
+        }
+    }
+
+    fn host_session(session: &str) -> (HostConnection, flume::Receiver<HostCommand>) {
+        let (commands, receiver) = flume::unbounded();
+        let (_wake_tx, wake) = flume::bounded(1);
+        (
+            HostConnection {
+                model: Arc::new(Mutex::new(HostModel {
+                    selected: Some(session.to_owned()),
+                    ..Default::default()
+                })),
+                commands,
+                wake,
+            },
+            receiver,
+        )
+    }
 
     #[test]
     fn normalize_program_strips_exe_and_whitespace() {
@@ -624,7 +799,102 @@ mod tests {
             normalize_program_name(r"C:\Program Files\PowerShell\7\pwsh.exe").as_deref(),
             Some("pwsh")
         );
-        assert_eq!(normalize_program_name("/usr/bin/nvim").as_deref(), Some("nvim"));
+        assert_eq!(
+            normalize_program_name("/usr/bin/nvim").as_deref(),
+            Some("nvim")
+        );
         assert_eq!(normalize_program_name("   "), None);
+    }
+
+    #[test]
+    fn pane_banners_classify_plugin_and_availability_states() {
+        // Old servers: an empty ui with the terminal creator is still a terminal.
+        let shell = window_with(layer_block(activity::TERMINAL, &[], None));
+        assert_eq!(pane_banner(&shell, "block:b"), None);
+        // API 64: a plugin that presents the terminal UI is drawn like a terminal.
+        let plugin = window_with(layer_block("com.superlogical.fs", &["terminal"], None));
+        assert_eq!(pane_banner(&plugin, "block:b"), None);
+
+        let unsupported = window_with(layer_block("com.superlogical.fs", &["graphics"], None));
+        assert_eq!(
+            pane_banner(&unsupported, "block:b"),
+            Some(PaneBanner::Unsupported {
+                detail: "Rex Rune can't display this block's interface yet.".into()
+            })
+        );
+
+        let starting = window_with(layer_block(
+            "com.superlogical.fs",
+            &["terminal"],
+            Some(availability(
+                "starting",
+                "plugin_starting",
+                Some("opening vault"),
+            )),
+        ));
+        assert_eq!(
+            pane_banner(&starting, "block:b"),
+            Some(PaneBanner::Starting {
+                detail: Some("opening vault".into())
+            })
+        );
+
+        let down = window_with(layer_block(
+            "com.superlogical.fs",
+            &["terminal"],
+            Some(availability("unavailable", "plugin_crashed", None)),
+        ));
+        assert_eq!(
+            pane_banner(&down, "block:b"),
+            Some(PaneBanner::Unavailable {
+                detail: Some("plugin_crashed".into())
+            })
+        );
+
+        // A down plugin may omit its ui until it is back; it keeps its pane and says why.
+        let down_without_ui = window_with(layer_block(
+            "com.superlogical.fs",
+            &[],
+            Some(availability("unavailable", "plugin_crashed", None)),
+        ));
+        assert_eq!(
+            pane_banner(&down_without_ui, "block:b"),
+            Some(PaneBanner::Unavailable {
+                detail: Some("plugin_crashed".into())
+            })
+        );
+    }
+
+    #[test]
+    fn sync_pane_sizes_skips_blocked_panes_and_resends_after_recovery() {
+        let (host, sent) = host_session("s1");
+        let area = Rect::new(0, 0, 80, 24);
+        let mut sizes = HashMap::new();
+        let blocked = pane(
+            "block:b",
+            area,
+            Some(PaneBanner::Unavailable {
+                detail: Some("plugin_crashed".into()),
+            }),
+        );
+
+        sync_pane_sizes(&host, std::slice::from_ref(&blocked), &mut sizes);
+        assert!(sizes.is_empty(), "no size is claimed while a block is down");
+        assert!(
+            sent.try_recv().is_err(),
+            "no resize is sent while a block is down"
+        );
+
+        let ready = pane("block:b", Rect::new(1, 1, 70, 20), None);
+        sync_pane_sizes(&host, &[ready], &mut sizes);
+        assert_eq!(sizes.get("block:b"), Some(&(70, 20)));
+        assert!(matches!(
+            sent.try_recv(),
+            Ok(HostCommand::Terminal {
+                block,
+                command: Command::Resize(70, 20, 560, 320),
+                ..
+            }) if block == "block:b"
+        ));
     }
 }

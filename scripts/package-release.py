@@ -52,7 +52,7 @@ def elf_floor():
     return _elf_floor
 
 
-PACKAGE_DETAIL = "Unofficial Rune-based client. Requires Rex Server API revision 0 through 41."
+PACKAGE_DETAIL = "Unofficial Rune-based client. Requires Rex Server API revision 0 through 64."
 
 
 def run(*args, **kwargs):

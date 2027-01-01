@@ -381,6 +381,7 @@ pub fn popover(s: &Workspace, viewport: [f32; 2]) -> El {
             && rex_rune::platform::downloads::available().is_ok()
             && s.active_terminal().is_some_and(|term| term.status().live)
             && let Some(target) = s.model().focused().and_then(|id| s.target(id))
+            && s.is_terminal_pane(&target)
         {
             empty = empty.child(row().child(pill(
                 "download-file",

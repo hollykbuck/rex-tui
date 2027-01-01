@@ -36,7 +36,10 @@ use std::{
 };
 
 use crate::{
-    input::{copy_to_clipboard_osc52, handle_key, handle_mouse, send_key_to_focused, sync_terminal_chrome},
+    input::{
+        copy_to_clipboard_osc52, handle_key, handle_mouse, send_key_to_focused,
+        sync_terminal_chrome,
+    },
     notifications::process_notifications,
     render::{build_sidebar_rows, render},
     snapshot::{capture_snapshot, compute_layout, sync_pane_sizes},
@@ -145,7 +148,7 @@ fn run_list_mode(endpoint: &str, host_label: &str, json_output: bool) -> Result<
                 } else if sessions_snapshot.is_empty() {
                     println!("No sessions on {host_label} ({endpoint})");
                 } else {
-                    println!("{:<18} {:<24} {}", "SESSION ID", "LABEL", "TABS");
+                    println!("{:<18} {:<24} TABS", "SESSION ID", "LABEL");
                     for (id, label, windows, active) in sessions_snapshot {
                         let mark = if active { "*" } else { " " };
                         println!("{mark}{:<17} {:<24} {}", id, label, windows);
@@ -200,7 +203,10 @@ fn main() -> Result<()> {
         if create.is_some() {
             None
         } else {
-            settings.sessions.get(&canonical_endpoint(&endpoint)).cloned()
+            settings
+                .sessions
+                .get(&canonical_endpoint(&endpoint))
+                .cloned()
         }
     });
 
@@ -399,6 +405,7 @@ fn run_loop(
                     if !state.has_overlay()
                         && let Some(block) = &snap.focused_block
                         && let Some(session) = &snap.session_id
+                        && snap.pane_accepts_input(block)
                     {
                         let _ = host.commands.send(HostCommand::Terminal {
                             session: session.clone(),

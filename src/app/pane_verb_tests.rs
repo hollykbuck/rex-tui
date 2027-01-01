@@ -35,6 +35,7 @@ pub(super) fn framed_terminal(
         let mut m = connection.model.lock().unwrap();
         m.connected = true;
         m.control_connected = true;
+        m.terminal_creator = true;
         m.frame = Some(Arc::new(Renderer::new().unwrap().frame(&terminal).unwrap()));
     }
     let key = ws.term_key(block);

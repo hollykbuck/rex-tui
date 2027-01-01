@@ -1,1 +1,8 @@
-{"rex_version":"1.0.2-preview.3","platform":"linux_amd64","commit":"b74a3a36ea94fa14b30a6891bec2f6f7016a647d","built_at":"2026-12-10T20:45:06Z","dirty":false,"api_revision":41}
+{
+  "rex_version": "1.1.0-preview.2",
+  "platform": "linux_amd64",
+  "commit": "be7e4dfeaaa349aba882553a7f6ea50d7ee983e2",
+  "built_at": "2026-12-21T20:13:02Z",
+  "dirty": false,
+  "api_revision": 64
+}

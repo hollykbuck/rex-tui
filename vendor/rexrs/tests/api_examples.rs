@@ -778,6 +778,23 @@ fn server_pairing_remove_response() {
 }
 
 #[test]
+fn server_plugin_restart_request() {
+    let value: rexrs::api::server::PluginRestart =
+        serde_json::from_str(r##"{"name": "notes"}"##).unwrap();
+    let json = serde_json::to_value(&value).unwrap();
+    let again: rexrs::api::server::PluginRestart = serde_json::from_value(json).unwrap();
+    assert_eq!(value, again);
+}
+
+#[test]
+fn server_plugin_restart_response() {
+    let value: rexrs::api::Empty = serde_json::from_str(r##"{}"##).unwrap();
+    let json = serde_json::to_value(&value).unwrap();
+    let again: rexrs::api::Empty = serde_json::from_value(json).unwrap();
+    assert_eq!(value, again);
+}
+
+#[test]
 fn server_status_response() {
     let value: rexrs::api::server::StatusResponse = serde_json::from_str(
         r##"{
@@ -1981,6 +1998,40 @@ fn session_new_window_response() {
     .unwrap();
     let json = serde_json::to_value(&value).unwrap();
     let again: rexrs::api::session::NewWindowResponse = serde_json::from_value(json).unwrap();
+    assert_eq!(value, again);
+}
+
+#[test]
+fn session_open_items_request() {
+    let value: rexrs::api::session::OpenItems = serde_json::from_str(
+        r##"{
+  "session_id": "session:<uuid>",
+  "opener": "block:01234567-89ab-cdef-0123-456789abcde1",
+  "items": [
+    {"kind": "file", "name": "report.csv", "path": "/home/m/report.csv", "size": 48211}
+  ],
+  "index": 0
+}"##,
+    )
+    .unwrap();
+    let json = serde_json::to_value(&value).unwrap();
+    let again: rexrs::api::session::OpenItems = serde_json::from_value(json).unwrap();
+    assert_eq!(value, again);
+}
+
+#[test]
+fn session_open_items_response() {
+    let value: rexrs::api::session::OpenItemsResponse = serde_json::from_str(
+        r##"{
+  "block_id": "block:01234567-89ab-cdef-0123-456789abcde2",
+  "flavor": "com.example.table.grid",
+  "mime": "text/csv",
+  "revision": 412
+}"##,
+    )
+    .unwrap();
+    let json = serde_json::to_value(&value).unwrap();
+    let again: rexrs::api::session::OpenItemsResponse = serde_json::from_value(json).unwrap();
     assert_eq!(value, again);
 }
 

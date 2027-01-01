@@ -199,6 +199,7 @@ pub(super) async fn declare_themes(
                     &worker.session,
                     block,
                     wanted,
+                    worker.terminal_creator,
                 ))
             })
             .collect()
@@ -212,21 +213,23 @@ pub(super) async fn declare_themes(
         } else {
             1
         };
-        for (session, block, wanted) in due.by_ref().take(limit) {
-            let request = wanted.clone().on(session.clone(), block.clone());
+        for (session, block, wanted, terminal_creator) in due.by_ref().take(limit) {
+            let args = serde_json::to_value(&wanted).context("terminal theme request")?;
+            let (method, payload) =
+                terminal_request(session, block, "set_theme", args, terminal_creator);
             pending.push(
                 Pending::send(
                     control,
-                    (session, block, wanted),
-                    SetTheme::NAME,
-                    request,
+                    (session, block, wanted, terminal_creator),
+                    &method,
+                    payload,
                     input::TIMEOUT,
                 )
                 .await?,
             );
         }
         while !pending.is_empty() {
-            let ((session, block, wanted), text) =
+            let ((session, block, wanted, terminal_creator), text) =
                 next(&mut pending, control, shared, state, events).await?;
             match text
                 .as_deref()
@@ -234,12 +237,17 @@ pub(super) async fn declare_themes(
                 .transpose()
             {
                 Ok(Some(_)) => {
-                    state.theme_set_supported = Some(true);
+                    if terminal_creator {
+                        state.theme_set_supported = Some(true);
+                    }
                     shared.update(|m| m.theme_declared = true);
                 }
                 Err(rexrs::Error::Api(
                     rexrs::ApiError::MethodNotFound { .. } | rexrs::ApiError::NotSupported { .. },
-                )) => {
+                ))
+                // Only Rex's own terminals say what the server takes. A plugin that has no
+                // themes answers for its block alone, which is remembered below.
+                if terminal_creator => {
                     state.theme_set_supported = Some(false);
                     shared.update(|m| {
                         m.themes_unsupported = true;

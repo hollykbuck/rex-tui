@@ -42,6 +42,10 @@ impl Workspace {
         let Some(session) = self.model().selected.clone() else {
             return;
         };
+        if !self.model().is_terminal_creator(&session, block) {
+            self.inform("Files can be uploaded only to a terminal pane.");
+            return;
+        }
         let live = self
             .terminals
             .get(&self.term_key(block))
@@ -334,7 +338,8 @@ mod tests {
                 {"window_id": "split", "label": "dev", "focused_block_id": focused,
                  "layers": [{"kind": "tiled", "layout": {"split": {"direction": "horizontal", "ratio": 0.5,
                     "before": {"block_id": "block:b"}, "after": {"block_id": "block:c"}}},
-                    "blocks": [{"block_id": "block:b"}, {"block_id": "block:c"}]}]}
+                    "blocks": [{"block_id": "block:b", "creator_name": "com.superlogical.terminal"},
+                        {"block_id": "block:c", "creator_name": "com.superlogical.terminal"}]}]}
             ]
         }))
         .expect("a view")

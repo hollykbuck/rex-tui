@@ -149,8 +149,10 @@ pub struct Http {
 /// The status of built-in Tailscale. Present only when the server can run it.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
 pub struct Tailscale {
-    /// Why built-in Tailscale turned off after its HTTPS listener failed. The next enable clears
-    /// it.
+    /// A message for a person. While disabled: why Tailscale is off when nobody turned it off, such
+    /// as a security tool that blocked it. The next enable clears it. While starting: what the
+    /// start is waiting for, such as someone to approve the program that runs Tailscale. It clears
+    /// by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// 'disabled' (off), 'starting', 'needs_login' (see auth_url), 'needs_machine_approval' (a
@@ -264,8 +266,9 @@ pub struct Config {
     /// How many times the server has loaded its configuration file since it started, counting from
     /// 1. It goes up on every load, even one that fails.
     pub generation: u64,
-    /// The SHA-256 of the configuration file and the modules it requires while it loads, in
-    /// lowercase hexadecimal. Empty if there's no file or it couldn't be read.
+    /// Identifies the keymap the configuration produced in this load, as a SHA-256 in lowercase
+    /// hexadecimal. A load that produces the same keymap has the same hash. Empty if there's no
+    /// file.
     pub hash: String,
 }
 
@@ -296,8 +299,8 @@ pub struct Listener {
     pub primary: Option<bool>,
 }
 
-/// Whether the policy allows remote access at all. When it doesn't, tailscale, anonymous, and
-/// pairing are off too.
+/// Whether the policy allows remote access at all. When it doesn't, tailscale, anonymous, pairing,
+/// and network_plugins are off too.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
 pub struct RemoteAccess {
     /// True if the user may turn the feature on.
@@ -412,8 +415,8 @@ pub struct DevicePolicy {
     /// or that isn't valid. Every remote feature is then off. Left out when false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub untrusted: Option<bool>,
-    /// Whether the policy allows remote access at all. When it doesn't, tailscale, anonymous, and
-    /// pairing are off too.
+    /// Whether the policy allows remote access at all. When it doesn't, tailscale, anonymous,
+    /// pairing, and network_plugins are off too.
     pub remote_access: RemoteAccess,
     /// Whether the policy allows built-in Tailscale and tailnet listeners.
     pub tailscale: RemoteAccess,
@@ -422,6 +425,11 @@ pub struct DevicePolicy {
     pub anonymous: RemoteAccess,
     /// Whether the policy allows pairing devices with the server.
     pub pairing: RemoteAccess,
+    /// Whether the policy allows network plugins, such as rex-net-foo for foo:// listeners. Servers
+    /// older than API revision 57 leave it out. Treat a rule with allowed false and no cause as
+    /// unknown, not off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_plugins: Option<RemoteAccess>,
     /// Which browser origin patterns the server may allow.
     pub websocket_origins: WebsocketOrigin,
     /// Each place the server looked for a policy, in the order it read them.
@@ -440,22 +448,131 @@ pub struct DevicePolicy {
     )]
     pub warnings: Vec<String>,
     /// What the server was asked to serve when it started but didn't, because of the policy, such
-    /// as a listener or an origin pattern. It doesn't change while the server runs. Left out when
-    /// there is nothing.
+    /// as a listener or an origin pattern. It doesn't change while the server runs, and what the
+    /// server turns off later isn't added. Left out when there is nothing.
     #[serde(
         default,
         deserialize_with = "crate::api::nullable",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub disabled: Vec<Disabled>,
-    /// What the server still serves that the policy now turns off. The server turns these off only
-    /// when it restarts. Left out when no restart is needed.
+    /// What the server still serves that the policy now turns off, such as a listener or an origin
+    /// pattern. The server turns these off by itself within about a minute of a policy change, so
+    /// the only item that stays is the primary listener when the policy is untrusted or needs a
+    /// newer Rex. A server older than API revision 57 turns them off only when it restarts. Left
+    /// out when there is nothing.
     #[serde(
         default,
         deserialize_with = "crate::api::nullable",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub restart_required: Vec<Disabled>,
+}
+
+/// Why the plugin can't run blocks right now, in the same words as its creators' and blocks'
+/// availability, such as plugin_crashed with the time of the next start. Left out while the plugin
+/// runs.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct Availability {
+    /// What the block is doing: 'starting' (calls wait for it to start) or 'unavailable' (calls
+    /// fail with block_unavailable). Treat a value you don't know as 'unavailable'.
+    pub state: String,
+    /// A short stable word that says why, such as plugin_crashed. More reasons may come later. Show
+    /// a reason you don't know as it is, or show message.
+    pub reason: String,
+    /// The reason as a short sentence for people, such as 'the plugin crashed'. Show it as it is.
+    /// It may be left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// When the server will next try to bring the block back by itself, as an RFC 3339 timestamp.
+    /// Left out when no time is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<String>,
+}
+
+/// The most recent problem with the plugin, such as a crash. Kept after the plugin runs again. Left
+/// out if nothing has gone wrong.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct LastError {
+    /// The problem, in a sentence the server writes, such as 'the plugin crashed (exit status 1)'.
+    /// Never contains text from the plugin.
+    pub message: String,
+    /// The plugin's own explanation, such as why it rejected its settings. The text comes from the
+    /// plugin. One line of at most 256 bytes. Left out when the plugin gave none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_message: Option<String>,
+    /// When the problem happened, as an RFC 3339 timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct Plugin {
+    /// The plugin's name, as rex.plugin declares it in the configuration file.
+    pub name: String,
+    /// Why the plugin can't run blocks right now, in the same words as its creators' and blocks'
+    /// availability, such as plugin_crashed with the time of the next start. Left out while the
+    /// plugin runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub availability: Option<Availability>,
+    /// The process ID of the plugin's program. Left out while no process runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<i64>,
+    /// The version the plugin reported when it last started. The text comes from the plugin. One
+    /// line of at most 256 bytes. Left out until the plugin has started once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// How many times the server started the plugin again after its first start, for any reason.
+    /// Left out when zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restarts: Option<i64>,
+    /// The most recent problem with the plugin, such as a crash. Kept after the plugin runs again.
+    /// Left out if nothing has gone wrong.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<LastError>,
+    /// The names of the plugin's block creators that sessions can use, sorted. Left out when there
+    /// are none.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub creators: Vec<String>,
+    /// True if the plugin's program changed on disk since the plugin started. The new version runs
+    /// after the next restart. Left out when false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_pending: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct NetworkPlugin {
+    /// The network's name, which is also the scheme of its addresses, such as foo for foo://studio.
+    pub network: String,
+    /// The plugin's addresses as the user typed them, such as foo://studio.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub addresses: Vec<String>,
+    /// 'starting', 'needs_login' (a person must sign in), 'needs_approval' (an administrator of the
+    /// network must approve this machine), 'running', 'failed' (see error), or 'disabled' (the
+    /// device policy turned it off, see error). Treat a value you don't know as 'starting'.
+    pub state: String,
+    /// Where callers on the network reach this machine, such as its name on the network. Present
+    /// while running, if the plugin reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// The link to open to sign in, while state is needs_login. Sent only to callers on the
+    /// server's Unix socket or named pipe. The network_plugins_changed event never includes it, so
+    /// call server.status for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_url: Option<String>,
+    /// A message for a person. While failed or disabled, why the plugin can't run. In other states,
+    /// a problem that doesn't stop the plugin, such as a rejected sign-in or an address on the
+    /// network that the server can't listen on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// The server's status, as server.status returns it.
@@ -495,7 +612,8 @@ pub struct ServerStatus {
     pub config: Config,
     /// Each endpoint the server accepts connections on, primary first. Servers older than API
     /// revision 12 leave it out. Doesn't include built-in Tailscale, which the tailscale member
-    /// describes.
+    /// describes. From API revision 57, the list can shrink while the server runs, when the device
+    /// policy turns off an extra listener.
     #[serde(
         default,
         deserialize_with = "crate::api::nullable",
@@ -508,6 +626,28 @@ pub struct ServerStatus {
     /// welcome.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_policy: Option<DevicePolicy>,
+    /// Each block plugin the server runs, in the order the configuration file declares them, then
+    /// each removed plugin that still has blocks. Left out when there are none.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub plugins: Vec<Plugin>,
+    /// Identifies this version of plugins. It starts at zero when the server starts and goes up
+    /// each time plugins changes. If a plugins_changed event carries a higher number, call
+    /// server.status again. Left out when it is zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugins_generation: Option<u64>,
+    /// Each network plugin the server was started with, such as rex-net-foo for --extra-listen
+    /// foo://studio. Only callers on the server's Unix socket or named pipe receive auth_url. Left
+    /// out when there are none.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub network_plugins: Vec<NetworkPlugin>,
 }
 
 /// The session the server chose and attached. Null if you sent attach_session_ids, or if no session
@@ -1033,9 +1173,40 @@ pub struct Block {
     /// when the block is detached.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer_id: Option<String>,
+    /// The host the block runs on, as the ID of a record from hosts.list, such as host:\<uuid\>. It
+    /// is the host the block was created with. Left out when the block runs on this server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     /// The client that owns the block. Left out when the block has no owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// Why the block can't take calls or input right now, as in session.view. Left out when the
+    /// block is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub availability: Option<Availability>,
+    /// The kinds of user interface the block presents, in the order it prefers them. 'terminal'
+    /// means the block serves the terminal data stream and the methods and events a terminal
+    /// renderer uses, so draw it as a terminal. More kinds may come later: skip a kind you don't
+    /// know and use the first one you do. Left out when the block presents none. A server that
+    /// predates this member never sends it. With such a server, decide by creator_name as before. A
+    /// block may list different kinds after block_availability_changed says it is available again,
+    /// so read it again then.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub ui: Vec<String>,
+    /// True if items can be dragged out of the block, as in session.view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drag: Option<bool>,
+    /// What the block accepts when items are dropped on it, as in session.view.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub drop: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
@@ -1562,8 +1733,17 @@ pub enum Direction {
 /// Move focus to the nearest block to the left, right, above, or below.
 ///
 /// - The search starts at the focused block of the active window. It covers every block in that
-///   window, floating layers included, by where each appears on screen. When two blocks are
-///   equally close, the one in front wins.
+///   window, floating layers included, by where each appears on screen.
+/// - Focus moves to the nearest block that borders the focused block on that side. A block that
+///   only meets it at a corner doesn't count. With floating layers, a block can lie that way
+///   without bordering the focused block. Focus moves to such a block only when no block borders
+///   that side.
+/// - When several blocks border that side, such as two blocks side by side above one wide block,
+///   the one the caller focused most recently wins. Moving down and back up returns to the block
+///   the caller started from, even if another user moved focus in between. The server keeps this
+///   history for each user. If the caller has focused none of those blocks, the one closest to
+///   the focused block's top-left corner wins. Between blocks that are still tied, the one in
+///   front wins.
 /// - If no block lies in `direction`, focus doesn't change and the call still succeeds. Moving
 ///   focus ends a zoom as `session.focus_block` describes.
 /// - If the session doesn't exist, the call fails with `session_not_found`. If the session has no
@@ -2509,6 +2689,11 @@ pub struct NewBlock {
     /// The block's label, up to 128 characters. Defaults to the flavor's short name, such as shell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// The host to run the block on, as the ID of a record from hosts.list, such as host:\<uuid\>.
+    /// Leave it out to run the block on this server. The block appears in this session, and the
+    /// host's server runs it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
     /// that repeats the key of an earlier successful call to the same method by the same principal,
     /// a short time later, creates nothing and returns the earlier response.
@@ -2524,6 +2709,7 @@ impl NewBlock {
             flavor: flavor.into(),
             options: Default::default(),
             label: Default::default(),
+            host: Default::default(),
             idempotency_key: Default::default(),
         }
     }
@@ -2538,6 +2724,14 @@ impl NewBlock {
     /// The block's label, up to 128 characters. Defaults to the flavor's short name, such as shell.
     pub fn label(mut self, value: impl Into<String>) -> Self {
         self.label = Some(value.into());
+        self
+    }
+
+    /// The host to run the block on, as the ID of a record from hosts.list, such as host:\<uuid\>.
+    /// Leave it out to run the block on this server. The block appears in this session, and the
+    /// host's server runs it.
+    pub fn host(mut self, value: impl Into<String>) -> Self {
+        self.host = Some(value.into());
         self
     }
 
@@ -2975,6 +3169,232 @@ impl NewWindow {
 impl crate::api::Method for NewWindow {
     const NAME: &'static str = "session.new_window";
     type Response = NewWindowResponse;
+}
+
+/// The result of [`OpenItems`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct OpenItemsResponse {
+    /// The new block that shows the items.
+    #[serde(default)]
+    pub block_id: Option<String>,
+    /// The flavor of the new block, such as com.example.table.grid.
+    pub flavor: String,
+    /// The media type the server found for the item at index, such as text/csv, or inode/directory
+    /// for a directory.
+    pub mime: String,
+    /// The session's revision after this call.
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+#[non_exhaustive]
+pub struct Item {
+    /// What the item is: file or directory.
+    pub kind: String,
+    /// The item's file name, such as report.csv, never a path. The server uses its extension to
+    /// find the type. Defaults to the last part of path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The media type the caller believes the item has, such as text/csv. It is only a hint. The
+    /// server finds the type itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    /// The size in bytes. Leave it out if it is not known, as for a directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<i64>,
+    /// The item's absolute path on the machine that holds it. Required for the item at index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The machine that holds the item, as a host_id from block_creator.list. Leave it out for an
+    /// item on the server's own machine. The server can't open items on another machine yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+}
+
+impl Item {
+    /// Creates a `Item` with its required fields.
+    pub fn new(kind: impl Into<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            name: Default::default(),
+            mime: Default::default(),
+            size: Default::default(),
+            path: Default::default(),
+            host_id: Default::default(),
+        }
+    }
+
+    /// The item's file name, such as report.csv, never a path. The server uses its extension to
+    /// find the type. Defaults to the last part of path.
+    pub fn name(mut self, value: impl Into<String>) -> Self {
+        self.name = Some(value.into());
+        self
+    }
+
+    /// The media type the caller believes the item has, such as text/csv. It is only a hint. The
+    /// server finds the type itself.
+    pub fn mime(mut self, value: impl Into<String>) -> Self {
+        self.mime = Some(value.into());
+        self
+    }
+
+    /// The size in bytes. Leave it out if it is not known, as for a directory.
+    pub fn size(mut self, value: i64) -> Self {
+        self.size = Some(value);
+        self
+    }
+
+    /// The item's absolute path on the machine that holds it. Required for the item at index.
+    pub fn path(mut self, value: impl Into<String>) -> Self {
+        self.path = Some(value.into());
+        self
+    }
+
+    /// The machine that holds the item, as a host_id from block_creator.list. Leave it out for an
+    /// item on the server's own machine. The server can't open items on another machine yet.
+    pub fn host_id(mut self, value: impl Into<String>) -> Self {
+        self.host_id = Some(value.into());
+        self
+    }
+}
+
+/// Open files or directories in a new block beside another. The server chooses the block by their
+/// type.
+///
+/// - The server finds the type of the item at `index` from its name and content. It then tries
+///   the flavors whose `open` in block_creator.list matches that type, with the closest match
+///   first, until a block accepts the items.
+/// - The new block goes on the right of the opener if the opener's pane is wider than it is tall
+///   in pixels, and below it otherwise. Each block gets half of the pane, and the new block gets
+///   focus. Set `direction` to choose the side.
+/// - The server closes a block that doesn't accept the items. Until then, the block appears in
+///   session.list_blocks, but never in a window. Clients receive block_created and block_closed
+///   events for it.
+/// - The call can take several seconds, and later requests on the same connection don't wait for
+///   it. Wait for the response before you use the new block.
+/// - If the client disconnects before the new block is in a window, the server closes the block.
+/// - A block can call this method for its own session. It leaves out `session_id`, `opener`, and
+///   `host_id`. The block is always the opener, so naming another block fails with `bad_request`.
+/// - If the calling client is attached to the session, it owns the new block. If a block makes
+///   the call, the new block starts with the calling block's owner.
+/// - If the session doesn't exist, the call fails with `session_not_found`. If `items` is empty
+///   or too long, `index` is outside it, or the item at `index` isn't a file or directory with an
+///   absolute path, it fails with `bad_request`.
+/// - If the item at `index` doesn't exist, the opener isn't in any window, or no creator offers
+///   the flavor in `with`, it fails with `not_found`. If the item can't be read, or the session
+///   has no windows, it fails with `conflict`.
+/// - If nothing opens the item's type, the flavor in `with` opens nothing, or an item is on
+///   another machine, it fails with `not_supported`.
+/// - If no block accepts the items and at least one refuses them, the call fails with `refused`
+///   and the first refusal's message. If none refuses them but one fails or takes too long, the
+///   call fails with `conflict`.
+///
+/// Wire method: `session.open_items`.
+///
+/// # Example
+///
+/// ```json
+/// {
+///   "session_id": "session:<uuid>",
+///   "opener": "block:01234567-89ab-cdef-0123-456789abcde1",
+///   "items": [
+///     {"kind": "file", "name": "report.csv", "path": "/home/m/report.csv", "size": 48211}
+///   ],
+///   "index": 0
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+#[non_exhaustive]
+pub struct OpenItems {
+    /// The session to act on.
+    pub session_id: String,
+    /// The items to show, in order, from 1 to 4096 of them. A block that shows one item at a time
+    /// gets only the one at index.
+    #[serde(default, deserialize_with = "crate::api::nullable")]
+    pub items: Vec<Item>,
+    /// The position in items of the item to show first, counting from 0. Defaults to 0. Its type
+    /// decides which block opens the items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<i64>,
+    /// The block whose pane is split to make room for the new block. It must be in a window.
+    /// Defaults to the focused block in the active window. A block that makes the call is always
+    /// the opener, so it leaves this out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opener: Option<String>,
+    /// The flavor to open the items with, such as com.example.table.grid. Only this flavor is
+    /// tried, even if it does not claim the type. It must list open in block_creator.list. Leave it
+    /// out to let the server choose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<String>,
+    /// How to divide the opener's pane: 'horizontal' puts the new block on the right, and
+    /// 'vertical' puts it below. Leave it out to divide the longer side of the pane, measured in
+    /// pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<crate::api::Direction>,
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+}
+
+impl OpenItems {
+    /// Creates a `OpenItems` with its required fields.
+    pub fn new(session_id: impl Into<String>, items: impl IntoIterator<Item = Item>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            items: items.into_iter().collect(),
+            index: Default::default(),
+            opener: Default::default(),
+            with: Default::default(),
+            direction: Default::default(),
+            idempotency_key: Default::default(),
+        }
+    }
+
+    /// The position in items of the item to show first, counting from 0. Defaults to 0. Its type
+    /// decides which block opens the items.
+    pub fn index(mut self, value: i64) -> Self {
+        self.index = Some(value);
+        self
+    }
+
+    /// The block whose pane is split to make room for the new block. It must be in a window.
+    /// Defaults to the focused block in the active window. A block that makes the call is always
+    /// the opener, so it leaves this out.
+    pub fn opener(mut self, value: impl Into<String>) -> Self {
+        self.opener = Some(value.into());
+        self
+    }
+
+    /// The flavor to open the items with, such as com.example.table.grid. Only this flavor is
+    /// tried, even if it does not claim the type. It must list open in block_creator.list. Leave it
+    /// out to let the server choose.
+    pub fn with(mut self, value: impl Into<String>) -> Self {
+        self.with = Some(value.into());
+        self
+    }
+
+    /// How to divide the opener's pane: 'horizontal' puts the new block on the right, and
+    /// 'vertical' puts it below. Leave it out to divide the longer side of the pane, measured in
+    /// pixels.
+    pub fn direction(mut self, value: crate::api::Direction) -> Self {
+        self.direction = Some(value);
+        self
+    }
+
+    /// A key of up to 128 bytes, chosen by the caller, that makes the call safe to retry. A call
+    /// that repeats the key of an earlier successful call to the same method by the same principal,
+    /// a short time later, creates nothing and returns the earlier response.
+    pub fn idempotency_key(mut self, value: impl Into<String>) -> Self {
+        self.idempotency_key = Some(value.into());
+        self
+    }
+}
+
+impl crate::api::Method for OpenItems {
+    const NAME: &'static str = "session.open_items";
+    type Response = OpenItemsResponse;
 }
 
 /// The result of [`OwnBlock`].
@@ -3777,9 +4197,45 @@ pub struct LayerBlock {
     /// host_id, the block sees the same files you do. Otherwise treat the block as remote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_id: Option<String>,
+    /// The host the block runs on, as the ID of a record from hosts.list, such as host:\<uuid\>. It
+    /// is the host the block was created with. Left out when the block runs on this server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     /// The client that owns the block. Left out when the block has no owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// Why the block can't take calls or input right now, with a reason and a retry time. Left out
+    /// when the block is available. Show the block in its place either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub availability: Option<Availability>,
+    /// The kinds of user interface the block presents, in the order it prefers them. 'terminal'
+    /// means the block serves the terminal data stream and the methods and events a terminal
+    /// renderer uses, so draw it as a terminal. More kinds may come later: skip a kind you don't
+    /// know and use the first one you do. Left out when the block presents none. A server that
+    /// predates this member never sends it. With such a server, decide by creator_name as before. A
+    /// block may list different kinds after block_availability_changed says it is available again,
+    /// so read it again then.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub ui: Vec<String>,
+    /// True if items can be dragged out of the block. Call its drag method at the cell where a drag
+    /// starts. Left out when they can't, and by older servers. Read it again after
+    /// block_availability_changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drag: Option<bool>,
+    /// What the block accepts when items are dropped on it with its drop method. An entry without a
+    /// slash is a kind of item, such as file or directory. An entry with a slash is a media type,
+    /// such as text/plain. Skip entries you don't recognize. Left out when the block accepts no
+    /// drops, and by older servers. Read it again after block_availability_changed.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub drop: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]

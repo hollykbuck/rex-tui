@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify Rex Server API 0..=41 down-negotiation against a private disposable Rex server.
+"""Verify Rex Server API 0..=64 down-negotiation against a private disposable Rex server.
 
 Never touches the user's live Rex server, default socket, settings, or sessions.
 All server state, sockets, and logs live in an isolated temporary directory and are
@@ -104,8 +104,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--probe", help="Path to built api_compat_probe binary")
     parser.add_argument("--rex", default="/usr/bin/rex", help="Path to rex server binary")
-    parser.add_argument("--max-revision", type=int, choices=range(24, 42), default=37,
-                        help="Highest revision (41 for preview.3, 37 for preview.1, 31 for 2870, "
+    parser.add_argument("--max-revision", type=int, choices=range(24, 65), default=37,
+                        help="Highest revision (64 for 1.1.0-preview.2, 41 for 1.0.2-preview.3, "
+                             "37 for 1.0.2-preview.1, 31 for 2870, "
                              "27 for 2714, 24 for 2670)")
     args = parser.parse_args()
 
@@ -227,7 +228,7 @@ def main() -> int:
             detail = ("; creation keys replay" if rev >= 26 else "; creation keys ignored") if rev >= 24 else ""
             if rev >= 24:
                 detail += "; undo " + ("undoable_for_secs, undoable ignored" if rev >= 33 else "undoable")
-                detail += "; input " + ("atomic" if rev >= 35 else "revision_too_low")
+                detail += "; input " + ("atomic" if rev >= 35 or revisions[1] > 41 else "revision_too_low")
                 detail += "; layer_id and close reason" if rev >= 36 else "; no layer_id or reason"
                 detail += "; format area" if rev >= 37 else "; area ignored"
             print(f"PASS rev {rev:>2} ({mode:<7}): {json.dumps(summary)}{detail}")

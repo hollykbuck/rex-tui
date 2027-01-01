@@ -15,8 +15,9 @@ ownership of source files and deeper internals, see [AGENTS.md](../AGENTS.md).
   OpenGL/EGL for Rune's fallback, xkbcommon, fontconfig and the Wayland/X11
   client libraries. For other platforms, see [macOS](#macos) and
   [Windows](#windows).
-- A running Rex server that supports an API revision from 0 through 41.
-  Compatibility records cover Linux servers **1.0.2-preview.3 (`b74a3a36`, API 41)**,
+- A running Rex server that supports an API revision from 0 through 64.
+  Compatibility records cover Linux servers **1.1.0-preview.2 (`be7e4dfe`, API 64)**,
+  **1.0.2-preview.3 (`b74a3a36`, API 41)**,
   **1.0.2-preview.1 (`e4ea8225`, API 37)**,
   **0.1.0-snapshot.2870 (`e48af6d4`, API 31)**,
   **0.1.0-snapshot.2714 (`165f3ad2`, API 27)**,
@@ -24,7 +25,7 @@ ownership of source files and deeper internals, see [AGENTS.md](../AGENTS.md).
   **0.1.0-snapshot.2562 (`9e2eef1`, API 21)**,
   **0.1.0-snapshot.2563 (`14f6d7f`, API 21)**,
   **0.0.1794323808-g757adf (API 13)** and **0.1.0-preview.14 (`7e460d0`, API 12)**;
-  see [API 38-41 compatibility](server-api41.md), [API 32-37 compatibility](server-api37.md),
+  see [API 42-64 compatibility](server-api64.md), [API 38-41 compatibility](server-api41.md), [API 32-37 compatibility](server-api37.md),
   [API 28-31 compatibility](server-api28.md), [API-27 compatibility](server-api27.md),
   [API-24 compatibility](server-api24.md),
   [API-21 compatibility results](server-api21.md),

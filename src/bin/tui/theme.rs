@@ -49,7 +49,11 @@ pub(crate) struct TuiTheme {
 }
 
 pub(crate) fn rgb_color(rgb: u32) -> Color {
-    Color::Rgb(((rgb >> 16) & 0xff) as u8, ((rgb >> 8) & 0xff) as u8, (rgb & 0xff) as u8)
+    Color::Rgb(
+        ((rgb >> 16) & 0xff) as u8,
+        ((rgb >> 8) & 0xff) as u8,
+        (rgb & 0xff) as u8,
+    )
 }
 
 impl TuiTheme {
@@ -105,7 +109,10 @@ pub(crate) fn cycle_chrome_theme(current: &ChromeTheme, delta: isize) -> ChromeT
     CHROME_BUILTINS[next].chrome.clone()
 }
 
-pub(crate) fn cycle_terminal_theme(current: &TerminalThemeChoice, delta: isize) -> TerminalThemeChoice {
+pub(crate) fn cycle_terminal_theme(
+    current: &TerminalThemeChoice,
+    delta: isize,
+) -> TerminalThemeChoice {
     let mut choices = Vec::with_capacity(3 + CHROME_BUILTINS.len());
     choices.push(TerminalThemeChoice::FollowServer);
     choices.push(TerminalThemeChoice::RexDefault);

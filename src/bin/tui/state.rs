@@ -4,12 +4,8 @@ use clap::{Parser, Subcommand};
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::{layout::Rect, widgets::ListState};
 use rex_rune::{
-    hosts::canonical_endpoint,
-    notify_coord::Coordinator,
-    platform,
-    settings::Settings,
-    terminal::CursorShape,
-    transport,
+    hosts::canonical_endpoint, notify_coord::Coordinator, platform, settings::Settings,
+    terminal::CursorShape, transport,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -613,7 +609,11 @@ pub(crate) fn parse_prefix_spec(spec: &str) -> Result<PrefixKey> {
     if raw.is_empty() {
         anyhow::bail!("prefix specification cannot be empty");
     }
-    let parts: Vec<&str> = raw.split('+').map(str::trim).filter(|s| !s.is_empty()).collect();
+    let parts: Vec<&str> = raw
+        .split('+')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
     if parts.is_empty() {
         anyhow::bail!("invalid prefix specification: {spec}");
     }
@@ -667,7 +667,10 @@ pub(crate) fn parse_prefix_spec(spec: &str) -> Result<PrefixKey> {
                 anyhow::bail!("unsupported key '{key_part}' in prefix '{spec}'");
             }
             let lower_ch = ch.to_ascii_lowercase();
-            (KeyCode::Char(lower_ch), lower_ch.to_ascii_uppercase().to_string())
+            (
+                KeyCode::Char(lower_ch),
+                lower_ch.to_ascii_uppercase().to_string(),
+            )
         }
     };
 
@@ -740,7 +743,10 @@ pub(crate) fn host_label_from_endpoint(endpoint: &str) -> String {
         .to_string()
 }
 
-pub(crate) fn resolve_initial_host(args: &Args, base_hosts: &[HostEntry]) -> Result<(String, String)> {
+pub(crate) fn resolve_initial_host(
+    args: &Args,
+    base_hosts: &[HostEntry],
+) -> Result<(String, String)> {
     if let Some(ep) = &args.endpoint {
         let label = base_hosts
             .iter()

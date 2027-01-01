@@ -7,7 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 const WRITE: &str = "com.superlogical.terminal.write";
 
-fn make_pane_live_owned(host: &HostConnection, block: &str, owner: bool) -> ClipboardReplyAuth {
+pub(super) fn make_pane_live_owned(
+    host: &HostConnection,
+    block: &str,
+    owner: bool,
+) -> ClipboardReplyAuth {
     let model = host.model.lock().unwrap();
     let control_epoch = model.connection_epoch;
     let pane = model.terminals.get(block).expect("pane connection");
@@ -30,7 +34,12 @@ fn make_pane_live_owned(host: &HostConnection, block: &str, owner: bool) -> Clip
     }
 }
 
-fn send_reply(host: &HostConnection, block: &str, auth: ClipboardReplyAuth, payload: &str) {
+pub(super) fn send_reply(
+    host: &HostConnection,
+    block: &str,
+    auth: ClipboardReplyAuth,
+    payload: &str,
+) {
     host.commands
         .send(HostCommand::Terminal {
             session: SESSION.into(),

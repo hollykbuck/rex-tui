@@ -73,6 +73,312 @@ impl crate::api::BlockMethod for DownloadBegin {
     type Response = DownloadBeginResponse;
 }
 
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+#[non_exhaustive]
+pub struct Item {
+    /// What the item is: file, directory or data. Treat any other value as data.
+    pub kind: String,
+    /// A single file name, such as report.pdf, never a path. Left out for data with no name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The media type without parameters, such as application/pdf. For a file it is usually guessed
+    /// from the name. Left out when it is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    /// The size in bytes. Left out when it is not known, as for a folder. An empty file has a size
+    /// of 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<i64>,
+    /// The absolute path of the item on the machine that holds it: the source block's machine, or
+    /// the client's own for an item from the client. Send it to a target only when the target block
+    /// has the same host_id as that machine. Even then it is only a hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Small content such as text, base64 encoded. At most 64 KiB in total for all the items of one
+    /// drag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+    /// A data ref on the source block that serves the item's content. Never forward it to the
+    /// target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#ref: Option<String>,
+}
+
+impl Item {
+    /// Creates a `Item` with its required fields.
+    pub fn new(kind: impl Into<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            name: Default::default(),
+            mime: Default::default(),
+            size: Default::default(),
+            path: Default::default(),
+            data: Default::default(),
+            r#ref: Default::default(),
+        }
+    }
+
+    /// A single file name, such as report.pdf, never a path. Left out for data with no name.
+    pub fn name(mut self, value: impl Into<String>) -> Self {
+        self.name = Some(value.into());
+        self
+    }
+
+    /// The media type without parameters, such as application/pdf. For a file it is usually guessed
+    /// from the name. Left out when it is not known.
+    pub fn mime(mut self, value: impl Into<String>) -> Self {
+        self.mime = Some(value.into());
+        self
+    }
+
+    /// The size in bytes. Left out when it is not known, as for a folder. An empty file has a size
+    /// of 0.
+    pub fn size(mut self, value: i64) -> Self {
+        self.size = Some(value);
+        self
+    }
+
+    /// The absolute path of the item on the machine that holds it: the source block's machine, or
+    /// the client's own for an item from the client. Send it to a target only when the target block
+    /// has the same host_id as that machine. Even then it is only a hint.
+    pub fn path(mut self, value: impl Into<String>) -> Self {
+        self.path = Some(value.into());
+        self
+    }
+
+    /// Small content such as text, base64 encoded. At most 64 KiB in total for all the items of one
+    /// drag.
+    pub fn data(mut self, value: impl Into<String>) -> Self {
+        self.data = Some(value.into());
+        self
+    }
+
+    /// A data ref on the source block that serves the item's content. Never forward it to the
+    /// target.
+    pub fn r#ref(mut self, value: impl Into<String>) -> Self {
+        self.r#ref = Some(value.into());
+        self
+    }
+}
+
+/// The result of [`Drag`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct DragResponse {
+    /// The things that can be dragged from the cell. Left out when there is nothing to drag there.
+    /// That is not an error.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub items: Vec<Item>,
+}
+
+/// The cell where the drag starts, counted as in a mouse event.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+#[non_exhaustive]
+pub struct At {
+    /// The column, counting from 0 at the block's left edge.
+    pub x: i64,
+    /// The row, counting from 0 at the block's top edge.
+    pub y: i64,
+}
+
+impl At {
+    /// Creates a `At` with its required fields.
+    pub fn new(x: i64, y: i64) -> Self {
+        Self { x, y }
+    }
+}
+
+/// Returns what can be dragged from the cell at, for a client that is starting a drag. No items
+/// means there is nothing to drag there. Call it only on a block whose flavor sets drag.
+///
+/// Wire method: `com.superlogical.fs.drag`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+#[non_exhaustive]
+pub struct Drag {
+    /// The cell where the drag starts, counted as in a mouse event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<At>,
+}
+
+impl Drag {
+    /// Creates a `Drag` with every field left out.
+    pub fn new() -> Self {
+        Self {
+            at: Default::default(),
+        }
+    }
+
+    /// The cell where the drag starts, counted as in a mouse event.
+    pub fn at(mut self, value: At) -> Self {
+        self.at = Some(value);
+        self
+    }
+}
+
+impl crate::api::BlockMethod for Drag {
+    const NAME: &'static str = "com.superlogical.fs.drag";
+    type Response = DragResponse;
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct Send {
+    /// The index of the item in the drop input's items.
+    pub item: i64,
+    /// The data ref on the target block to send the item's content to.
+    pub r#ref: String,
+}
+
+/// The result of [`Drop`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct DropResponse {
+    /// The items whose content the target wants, each with the data ref to send it to. Left out
+    /// when the target needs nothing more.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub send: Vec<Send>,
+}
+
+/// The cell the items were dropped on, counted as in a mouse event. Left out when the drop has no
+/// position, as for a paste or a picked attachment. A drop with no position is not a drop on the
+/// top left cell.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+#[non_exhaustive]
+pub struct DropAt {
+    /// The column, counting from 0 at the block's left edge.
+    pub x: i64,
+    /// The row, counting from 0 at the block's top edge.
+    pub y: i64,
+}
+
+impl DropAt {
+    /// Creates a `DropAt` with its required fields.
+    pub fn new(x: i64, y: i64) -> Self {
+        Self { x, y }
+    }
+}
+
+/// Tells the block that items were dropped on the cell at. Leave at out for a drop with no
+/// position, such as a paste. The output is empty when the block needs nothing more. An error with
+/// the code refused means the block declined the items, and its message says why. Call it only on a
+/// block whose flavor lists drop.
+///
+/// Wire method: `com.superlogical.fs.drop`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+#[non_exhaustive]
+pub struct Drop {
+    /// The cell the items were dropped on, counted as in a mouse event. Left out when the drop has
+    /// no position, as for a paste or a picked attachment. A drop with no position is not a drop on
+    /// the top left cell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<DropAt>,
+    /// The dropped items, from a source block's drag output or from the client's own machine.
+    /// Include path only when the target block has the same host_id as the machine that holds the
+    /// item. Never include ref.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub items: Vec<Item>,
+}
+
+impl Drop {
+    /// Creates a `Drop` with every field left out.
+    pub fn new() -> Self {
+        Self {
+            at: Default::default(),
+            items: Default::default(),
+        }
+    }
+
+    /// The cell the items were dropped on, counted as in a mouse event. Left out when the drop has
+    /// no position, as for a paste or a picked attachment. A drop with no position is not a drop on
+    /// the top left cell.
+    pub fn at(mut self, value: DropAt) -> Self {
+        self.at = Some(value);
+        self
+    }
+
+    /// The dropped items, from a source block's drag output or from the client's own machine.
+    /// Include path only when the target block has the same host_id as the machine that holds the
+    /// item. Never include ref.
+    pub fn items(mut self, value: impl IntoIterator<Item = Item>) -> Self {
+        self.items = value.into_iter().collect();
+        self
+    }
+}
+
+impl crate::api::BlockMethod for Drop {
+    const NAME: &'static str = "com.superlogical.fs.drop";
+    type Response = DropResponse;
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct SelectedResponseItem {
+    /// What the entry is: file, directory, link or other. A device, socket or pipe is other. Treat
+    /// any other value as other.
+    pub kind: String,
+    /// The entry's file name, such as report.pdf.
+    pub name: String,
+    /// The entry's absolute path on the machine where the block is running. For a link, this is the
+    /// path of the link itself.
+    pub path: String,
+    /// The media type without parameters, such as application/pdf. A folder has inode/directory.
+    /// The type comes from the file's name and first bytes, or from the name alone if the file
+    /// cannot be read or is only in cloud storage. For a link, this is the type of the file or
+    /// folder it leads to. Left out for kind other, and when it is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    /// The size of the file in bytes. For a link, the size of the file it leads to. Left out for a
+    /// folder and when it is not known. An empty file has a size of 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<i64>,
+    /// When the entry last changed. For a link, when the file or folder it leads to last changed.
+    /// Left out when it is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_at: Option<String>,
+}
+
+/// The result of [`Selected`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct SelectedResponse {
+    /// The selected entry. Left out when nothing is selected. It holds at most one entry, but a
+    /// later version may return several.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub items: Vec<SelectedResponseItem>,
+}
+
+/// Return the file, folder or link that is selected in a file browser, with its path, type, size
+/// and modification time. The call never downloads a file from cloud storage. It works only on
+/// blocks of the browser flavor. Other blocks answer not_supported.
+///
+/// Wire method: `com.superlogical.fs.selected`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+#[non_exhaustive]
+pub struct Selected {}
+
+impl Selected {
+    /// Creates a `Selected` with every field left out.
+    pub fn new() -> Self {
+        Self {}
+    }
+}
+
+impl crate::api::BlockMethod for Selected {
+    const NAME: &'static str = "com.superlogical.fs.selected";
+    type Response = SelectedResponse;
+}
+
 /// The result of [`UploadBegin`].
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
 pub struct UploadBeginResponse {

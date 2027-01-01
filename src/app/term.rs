@@ -336,7 +336,25 @@ impl Term {
         }
     }
 
+    #[cfg(test)]
+    pub fn local_echo_mode(&self) -> LocalEcho {
+        self.local_echo_mode
+    }
+
+    /// Only Rex's own terminals echo locally. A plugin draws what it likes for a key, so its
+    /// pane stays at Off whatever the setting says.
     pub fn set_local_echo(&mut self, mode: LocalEcho) {
+        let mode = if self
+            .connection
+            .model
+            .lock()
+            .expect("terminal model")
+            .terminal_creator
+        {
+            mode
+        } else {
+            LocalEcho::Off
+        };
         if self.local_echo_mode != mode {
             self.local_echo_mode = mode;
             let model = self.connection.model.lock().expect("terminal model");
@@ -421,7 +439,7 @@ impl Term {
                 model.copy_ended_epoch,
                 model.clipboard_read.take(),
                 model.stream_epoch,
-                model.connected && model.control_connected,
+                model.connected && model.control_connected && !model.unavailable,
             )
         };
         if notice.is_some() {
@@ -641,7 +659,8 @@ impl Term {
     pub fn status(&self) -> Status {
         let m = self.connection.model.lock().expect("terminal model");
         Status {
-            live: m.connected && m.control_connected,
+            // A block that is down takes no input, even while its stream is still open.
+            live: m.connected && m.control_connected && !m.unavailable,
             owner: m.owner,
             status: m.status.clone(),
         }

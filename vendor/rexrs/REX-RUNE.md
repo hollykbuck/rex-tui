@@ -7,8 +7,8 @@ Vendored from `https://github.com/a10y/rexrs` at
 
 Local changes:
 
-- `codegen/help.json` and `version.json` capture Rex `1.0.2-preview.3`,
-  commit `b74a3a36ea94fa14b30a6891bec2f6f7016a647d`, API revision 41. Both
+- `codegen/help.json` and `version.json` capture Rex `1.1.0-preview.2`,
+  commit `be7e4dfeaaa349aba882553a7f6ea50d7ee983e2`, API revision 64. Both
   are verbatim outputs of `rex api list --json` and `server.version` on a
   disposable server. `python3 codegen/generate.py`
   regenerates the committed types and example tests. The API additions since
@@ -41,7 +41,13 @@ Local changes:
   the API 36 `block_created` and `block_closed` members need no generated
   type. API 38 adds `program_path` to Program Resume reads, API 39 adds optional
   `device_policy` to status and bootstrap, and API 40 adds audio block `status`.
-  API 41 changes only the speaker stream format. See [API 38-41](../../docs/server-api41.md).
+  API 41 changes only the speaker stream format. APIs 42 through 64 add block
+  and flavor `ui`, `drag`, `drop` and `open` metadata, block and creator
+  `availability`, `session.open_items`, plugin status/restart methods,
+  `block_creator.list.generation`, `data.connect.channel_nonce`, the viewer
+  creator and block, the filesystem drag/drop methods, and `block.method`
+  routing for terminal renderer methods on plugin blocks. See
+  [API 38-41](../../docs/server-api41.md) and [API 42-64](../../docs/server-api64.md).
   Rex Rune's metadata reader does not use the generated Program Resume response type.
   Because `com.superlogical.terminal.ports` shares its process object shape
   with `com.superlogical.terminal.process`, `generate.py` names that shared
@@ -55,7 +61,7 @@ Local changes:
   repository for the comparisons.
 - `ClientBuilder::api_revisions(min..=max)` passes an explicit supported range
   to HELLO. The SDK default still advertises only its generated revision.
-  Rex Rune advertises 0-41, validates WELCOME and keeps per-feature revision
+  Rex Rune advertises 0-64, validates WELCOME and keeps per-feature revision
   gates (stop server on 4, bundled bootstrap tickets on 8, uploads on 11, SSH
   setup on 12, floating layers and downloads on 13, and creation
   `idempotency_key` on 26 and later, `undoable` on 20 through 32 and
@@ -85,6 +91,10 @@ Local changes:
   rectangle. `tests/undo.rs` uses `undoable_for_secs`.
 - `tests/api_41.rs` covers the full resume path, optional policy in both status
   replies, and audio status with an unknown backend and problem.
+- `tests/api_64.rs` covers block and flavor UI/drag/drop/open metadata,
+  availability and plugin status, `session.open_items`, `data.connect` channel
+  nonces, `block_creator.list.generation`, `server.plugin_restart`, and the
+  viewer block's methods.
 - The generator preserves `attach_session_ids` as `Option<Vec<String>>`:
   omitting it selects a default session, while an explicit `[]` attaches none.
   A serialization test covers this distinction.

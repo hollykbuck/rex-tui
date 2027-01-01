@@ -9,11 +9,6 @@ fn round_trip<T: DeserializeOwned + Serialize>(value: &Value) {
 }
 
 #[test]
-fn generated_for_revision_41() {
-    assert_eq!(rexrs::api::API_REVISION, 41);
-}
-
-#[test]
 fn trusted_record_can_include_the_resolved_program() {
     round_trip::<terminal::ProgramResumeRecordsResponse>(&json!({"records": [{
         "owner": {"pid": 42, "name": "demo"}, "reported_at": "2026-12-10T20:45:06Z",

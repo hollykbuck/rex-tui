@@ -41,8 +41,10 @@ fn session_view(session_id: &str, focused: &str) -> rexrs::api::session::ViewRes
                     }
                 },
                 "blocks": [
-                    { "block_id": "block:a", "label": "nvim", "owner": "client:me" },
-                    { "block_id": "block:b", "label": "shell", "owner": "client:me" }
+                    { "block_id": "block:a", "label": "nvim", "owner": "client:me",
+                      "creator_name": "com.superlogical.terminal" },
+                    { "block_id": "block:b", "label": "shell", "owner": "client:me",
+                      "creator_name": "com.superlogical.terminal" }
                 ]
             }]
         }]
@@ -159,6 +161,7 @@ impl Rig {
                 stream_epoch: 1,
                 restore_generation: 1,
                 owner: true,
+                terminal_creator: true,
                 ..Model::default()
             }));
             let (_wake_tx, wake) = flume::bounded(1);
@@ -1100,5 +1103,50 @@ fn in_flight_clipboard_reply_token_is_revoked_on_deny_blur_and_context_change() 
             auth.authorized.load(Ordering::Acquire),
             "passive add_host_as(show = false) must keep active pane's valid reply token authorized"
         );
+    }
+}
+
+#[test]
+fn a_plugin_block_is_refused_the_clipboard_even_when_reads_are_allowed() {
+    use rexrs::api::session::ViewResponse;
+    fn creator(view: &mut ViewResponse, name: Option<&str>) {
+        let block = &mut view.windows[0].layers[0].blocks[0];
+        block.creator_name = name.map(Into::into);
+        block.ui = vec!["terminal".into()];
+    }
+    // Either the view or the pane saying it is a plugin is enough to refuse it.
+    for (name, pane_is_terminal, allowed) in [
+        (Some("com.superlogical.terminal"), true, true),
+        (Some("com.superlogical.terminal"), false, false),
+        (Some("com.superlogical.fs"), true, false),
+        (Some("com.superlogical.fs"), false, false),
+        (None, true, false),
+    ] {
+        for policy in [ClipboardReadAccess::Allow, ClipboardReadAccess::Ask] {
+            let mut rig = Rig::new(policy);
+            let key = rig.key("block:a");
+            rig.rt.update(|s, _| {
+                creator(s.hosts[0].model.views.get_mut("s1").expect("view"), name);
+                s.terminals[&key]
+                    .connection
+                    .model
+                    .lock()
+                    .unwrap()
+                    .terminal_creator = pane_is_terminal;
+            });
+            rig.emit_query("block:a", Osc52Selector::Clipboard, Osc52Terminator::St);
+            let case = format!("{name:?} {pane_is_terminal} {policy:?}");
+            let ask = policy == ClipboardReadAccess::Ask;
+            assert_eq!(
+                rig.rt.state.is_clipboard_read_open(),
+                allowed && ask,
+                "{case}"
+            );
+            assert_eq!(
+                rig.take_replies().len(),
+                usize::from(allowed && !ask),
+                "{case}"
+            );
+        }
     }
 }

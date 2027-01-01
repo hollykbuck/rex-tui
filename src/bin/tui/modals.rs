@@ -73,10 +73,7 @@ pub(crate) fn picker_tab_fold_key(session_id: &str, window_id: &str) -> String {
     format!("tab:{session_id}:{window_id}")
 }
 
-pub(crate) fn tree_picker_rows(
-    snap: &Snapshot,
-    expanded: &HashSet<String>,
-) -> Vec<TreePickerRow> {
+pub(crate) fn tree_picker_rows(snap: &Snapshot, expanded: &HashSet<String>) -> Vec<TreePickerRow> {
     let mut rows = Vec::new();
     for sess in &snap.picker_sessions {
         let is_exp = expanded.contains(&sess.id);
@@ -322,7 +319,7 @@ pub(crate) fn render_host_switcher(
     area: Rect,
 ) {
     if let Some(edit) = &switcher.edit {
-        let popup = centered_rect(area, area.width.min(68).max(34), 9);
+        let popup = centered_rect(area, area.width.clamp(34, 68), 9);
         f.render_widget(Clear, popup);
         let marker = |idx: usize| -> &'static str {
             if edit.field == idx {
@@ -369,7 +366,7 @@ pub(crate) fn render_host_switcher(
     }
 
     if let Some(input) = &switcher.custom_input {
-        let popup = centered_rect(area, area.width.min(68).max(32), 5);
+        let popup = centered_rect(area, area.width.clamp(32, 68), 5);
         f.render_widget(Clear, popup);
         let text = vec![
             Line::from(format!("> {input}_")),
@@ -386,7 +383,7 @@ pub(crate) fn render_host_switcher(
         return;
     }
 
-    let width = area.width.min(72).max(32);
+    let width = area.width.clamp(32, 72);
     let height = area.height.min((switcher.hosts.len() as u16 + 4).max(6));
     let popup = centered_rect(area, width, height);
     f.render_widget(Clear, popup);
@@ -401,7 +398,10 @@ pub(crate) fn render_host_switcher(
             } else {
                 "  "
             };
-            ListItem::new(format!("{mark}{:<16} [{}]  {}", h.label, h.source, h.endpoint))
+            ListItem::new(format!(
+                "{mark}{:<16} [{}]  {}",
+                h.label, h.source, h.endpoint
+            ))
         })
         .collect();
 
@@ -425,7 +425,7 @@ pub(crate) fn render_tab_menu(
     area: Rect,
 ) {
     if let Some(buf) = &menu.renaming {
-        let popup = centered_rect(area, area.width.min(48).max(26), 5);
+        let popup = centered_rect(area, area.width.clamp(26, 48), 5);
         menu.popup = popup;
         f.render_widget(Clear, popup);
         let text = vec![
@@ -439,8 +439,12 @@ pub(crate) fn render_tab_menu(
             )),
         ];
         let dialog = Paragraph::new(text).block(
-            modal_block(format!(" Rename \"{}\" ", menu.label), theme.accent, theme.popover)
-                .style(Style::default().bg(theme.popover).fg(theme.ink)),
+            modal_block(
+                format!(" Rename \"{}\" ", menu.label),
+                theme.accent,
+                theme.popover,
+            )
+            .style(Style::default().bg(theme.popover).fg(theme.ink)),
         );
         f.render_widget(dialog, popup);
         return;
@@ -496,9 +500,7 @@ pub(crate) fn server_panel_items(snap: &Snapshot) -> Vec<(String, ServerAction)>
     let version_str = build
         .and_then(|b| b.rex_version.as_deref())
         .unwrap_or("unknown");
-    let platform_str = build
-        .and_then(|b| b.platform.as_deref())
-        .unwrap_or("-");
+    let platform_str = build.and_then(|b| b.platform.as_deref()).unwrap_or("-");
     items.push((
         format!("Version: {version_str} ({platform_str})"),
         ServerAction::InfoOnly,
@@ -509,7 +511,10 @@ pub(crate) fn server_panel_items(snap: &Snapshot) -> Vec<(String, ServerAction)>
         .map_or_else(|| "-".into(), |p| p.to_string());
     let listeners = proc_info.map_or(0, |p| p.listeners.len());
     items.push((
-        format!("PID: {pid_str}   Listeners: {listeners}   Epoch: {}", snap.server.epoch),
+        format!(
+            "PID: {pid_str}   Listeners: {listeners}   Epoch: {}",
+            snap.server.epoch
+        ),
         ServerAction::InfoOnly,
     ));
 
@@ -531,7 +536,11 @@ pub(crate) fn server_panel_items(snap: &Snapshot) -> Vec<(String, ServerAction)>
         items.push((
             format!(
                 "  Tailnet Members: {}",
-                if ts.allow_tailnet_members { "allowed" } else { "owner-only" }
+                if ts.allow_tailnet_members {
+                    "allowed"
+                } else {
+                    "owner-only"
+                }
             ),
             ServerAction::ToggleTailnetMembers,
         ));
@@ -610,15 +619,19 @@ pub(crate) fn render_server_panel(
             .map(|l| Line::from(format!("  {l}")))
             .collect();
         let dialog = Paragraph::new(lines).block(
-            modal_block(" Device Pairing QR (Esc: back) ", theme.accent, theme.popover)
-                .style(Style::default().bg(theme.popover).fg(theme.ink)),
+            modal_block(
+                " Device Pairing QR (Esc: back) ",
+                theme.accent,
+                theme.popover,
+            )
+            .style(Style::default().bg(theme.popover).fg(theme.ink)),
         );
         f.render_widget(dialog, popup);
         return;
     }
 
     if panel.confirm_stop {
-        let popup = centered_rect(area, area.width.min(48).max(30), 5);
+        let popup = centered_rect(area, area.width.clamp(30, 48), 5);
         f.render_widget(Clear, popup);
         let text = vec![
             Line::from(Span::styled(
@@ -639,7 +652,7 @@ pub(crate) fn render_server_panel(
     }
 
     let rows = server_panel_items(snap);
-    let width = area.width.min(76).max(40);
+    let width = area.width.clamp(40, 76);
     let height = area.height.min((rows.len() as u16 + 4).max(10));
     let popup = centered_rect(area, width, height);
     f.render_widget(Clear, popup);
@@ -703,7 +716,9 @@ pub(crate) fn execute_tab_menu_action(
     match idx {
         0 => {
             state.collapsed_sessions.remove(&menu.session);
-            let _ = host.commands.send(HostCommand::Select(menu.session.clone()));
+            let _ = host
+                .commands
+                .send(HostCommand::Select(menu.session.clone()));
             state
                 .settings
                 .sessions
@@ -712,7 +727,9 @@ pub(crate) fn execute_tab_menu_action(
         }
         1 => {
             state.collapsed_sessions.remove(&menu.session);
-            let _ = host.commands.send(HostCommand::Select(menu.session.clone()));
+            let _ = host
+                .commands
+                .send(HostCommand::Select(menu.session.clone()));
             let cwd_from = (snap.session_id.as_deref() == Some(menu.session.as_str()))
                 .then_some(snap.focused_block.as_deref())
                 .flatten();
@@ -776,48 +793,178 @@ pub(crate) fn settings_rows(
     let on_off = |b: bool| if b { "on" } else { "off" }.to_string();
     match section {
         SettingsSection::General => vec![
-            (SettingId::PrefixKey, "Prefix Key", state.prefix.label.clone(), "tui.json"),
-            (SettingId::MouseCapture, "Mouse Capture", on_off(state.tui_config.mouse_capture), "tui.json"),
-            (SettingId::ScrollStep, "Scroll Step", format!("{} lines", state.tui_config.scroll_step), "tui.json"),
+            (
+                SettingId::PrefixKey,
+                "Prefix Key",
+                state.prefix.label.clone(),
+                "tui.json",
+            ),
+            (
+                SettingId::MouseCapture,
+                "Mouse Capture",
+                on_off(state.tui_config.mouse_capture),
+                "tui.json",
+            ),
+            (
+                SettingId::ScrollStep,
+                "Scroll Step",
+                format!("{} lines", state.tui_config.scroll_step),
+                "tui.json",
+            ),
             (
                 SettingId::StatusBar,
                 "Status Bar",
-                if state.tui_config.show_status_bar { "visible" } else { "auto-hide" }.into(),
+                if state.tui_config.show_status_bar {
+                    "visible"
+                } else {
+                    "auto-hide"
+                }
+                .into(),
                 "tui.json",
             ),
             (
                 SettingId::Sidebar,
                 "Sidebar",
-                if state.settings.sidebar_open { "open" } else { "closed" }.into(),
+                if state.settings.sidebar_open {
+                    "open"
+                } else {
+                    "closed"
+                }
+                .into(),
                 "workspace.json",
             ),
-            (SettingId::SyncSharedHosts, "Sync Shared Hosts", on_off(state.settings.sync_shared_hosts), "workspace.json"),
-            (SettingId::LocalRexConfig, "Local Rex Config", on_off(state.settings.local_rex_config), "workspace.json"),
-            (SettingId::GeneratedTitles, "Generated Titles", on_off(state.settings.generated_titles), "workspace.json"),
-            (SettingId::AgentSessionNaming, "Agent Session Naming", on_off(state.settings.agent_session_naming), "workspace.json"),
+            (
+                SettingId::SyncSharedHosts,
+                "Sync Shared Hosts",
+                on_off(state.settings.sync_shared_hosts),
+                "workspace.json",
+            ),
+            (
+                SettingId::LocalRexConfig,
+                "Local Rex Config",
+                on_off(state.settings.local_rex_config),
+                "workspace.json",
+            ),
+            (
+                SettingId::GeneratedTitles,
+                "Generated Titles",
+                on_off(state.settings.generated_titles),
+                "workspace.json",
+            ),
+            (
+                SettingId::AgentSessionNaming,
+                "Agent Session Naming",
+                on_off(state.settings.agent_session_naming),
+                "workspace.json",
+            ),
         ],
         SettingsSection::Appearance => vec![
-            (SettingId::ForceCursorStyle, "Force Cursor Style", on_off(state.settings.terminal.cursor_force), "workspace.json"),
-            (SettingId::CursorStyle, "Cursor Style", cursor_style.into(), "workspace.json"),
-            (SettingId::ChromeTheme, "Chrome Theme", state.settings.chrome_theme.name().to_string(), "workspace.json"),
-            (SettingId::TerminalTheme, "Terminal Theme", terminal_theme_label(&state.settings.terminal_theme), "workspace.json"),
+            (
+                SettingId::ForceCursorStyle,
+                "Force Cursor Style",
+                on_off(state.settings.terminal.cursor_force),
+                "workspace.json",
+            ),
+            (
+                SettingId::CursorStyle,
+                "Cursor Style",
+                cursor_style.into(),
+                "workspace.json",
+            ),
+            (
+                SettingId::ChromeTheme,
+                "Chrome Theme",
+                state.settings.chrome_theme.name().to_string(),
+                "workspace.json",
+            ),
+            (
+                SettingId::TerminalTheme,
+                "Terminal Theme",
+                terminal_theme_label(&state.settings.terminal_theme),
+                "workspace.json",
+            ),
         ],
         SettingsSection::ToastSound => vec![
-            (SettingId::ToastDelivery, "Toast Delivery", state.tui_config.toast_delivery.label().to_string(), "tui.json"),
-            (SettingId::ToastPosition, "Toast Position", state.tui_config.toast_position.label().to_string(), "tui.json"),
-            (SettingId::ToastDuration, "Toast Duration", format!("{}s", state.tui_config.toast_seconds), "tui.json"),
-            (SettingId::SoundMode, "Sound Mode", state.tui_config.sound_mode.label().to_string(), "tui.json"),
-            (SettingId::PlaySounds, "Play Sounds", on_off(state.settings.notifications.play_sounds), "workspace.json"),
+            (
+                SettingId::ToastDelivery,
+                "Toast Delivery",
+                state.tui_config.toast_delivery.label().to_string(),
+                "tui.json",
+            ),
+            (
+                SettingId::ToastPosition,
+                "Toast Position",
+                state.tui_config.toast_position.label().to_string(),
+                "tui.json",
+            ),
+            (
+                SettingId::ToastDuration,
+                "Toast Duration",
+                format!("{}s", state.tui_config.toast_seconds),
+                "tui.json",
+            ),
+            (
+                SettingId::SoundMode,
+                "Sound Mode",
+                state.tui_config.sound_mode.label().to_string(),
+                "tui.json",
+            ),
+            (
+                SettingId::PlaySounds,
+                "Play Sounds",
+                on_off(state.settings.notifications.play_sounds),
+                "workspace.json",
+            ),
         ],
         SettingsSection::Notifications => vec![
-            (SettingId::SystemNotifications, "System Notifications", on_off(state.settings.notifications.system_notifications), "workspace.json"),
-            (SettingId::ShowInTabs, "Show in Tabs", on_off(state.settings.notifications.show_in_tabs), "workspace.json"),
-            (SettingId::ShowWorkingInTabs, "Show Working in Tabs", on_off(state.settings.notifications.show_working_in_tabs), "workspace.json"),
-            (SettingId::NotifyDone, "Notify Done", on_off(state.settings.notifications.done), "workspace.json"),
-            (SettingId::NotifyBlocked, "Notify Blocked", on_off(state.settings.notifications.blocked), "workspace.json"),
-            (SettingId::NotifyError, "Notify Error", on_off(state.settings.notifications.error), "workspace.json"),
-            (SettingId::NotifyWorking, "Notify Working", on_off(state.settings.notifications.working), "workspace.json"),
-            (SettingId::ProgramMessages, "Program Messages", on_off(state.settings.notifications.program_messages), "workspace.json"),
+            (
+                SettingId::SystemNotifications,
+                "System Notifications",
+                on_off(state.settings.notifications.system_notifications),
+                "workspace.json",
+            ),
+            (
+                SettingId::ShowInTabs,
+                "Show in Tabs",
+                on_off(state.settings.notifications.show_in_tabs),
+                "workspace.json",
+            ),
+            (
+                SettingId::ShowWorkingInTabs,
+                "Show Working in Tabs",
+                on_off(state.settings.notifications.show_working_in_tabs),
+                "workspace.json",
+            ),
+            (
+                SettingId::NotifyDone,
+                "Notify Done",
+                on_off(state.settings.notifications.done),
+                "workspace.json",
+            ),
+            (
+                SettingId::NotifyBlocked,
+                "Notify Blocked",
+                on_off(state.settings.notifications.blocked),
+                "workspace.json",
+            ),
+            (
+                SettingId::NotifyError,
+                "Notify Error",
+                on_off(state.settings.notifications.error),
+                "workspace.json",
+            ),
+            (
+                SettingId::NotifyWorking,
+                "Notify Working",
+                on_off(state.settings.notifications.working),
+                "workspace.json",
+            ),
+            (
+                SettingId::ProgramMessages,
+                "Program Messages",
+                on_off(state.settings.notifications.program_messages),
+                "workspace.json",
+            ),
         ],
     }
 }
@@ -831,7 +978,7 @@ pub(crate) fn render_settings_modal(
 ) {
     if let Some(picker) = &mut modal.theme_picker {
         let filtered = filtered_theme_entries(picker);
-        let popup = centered_rect(area, area.width.min(68).max(36), area.height.min(22).max(10));
+        let popup = centered_rect(area, area.width.clamp(36, 68), area.height.clamp(10, 22));
         f.render_widget(Clear, popup);
 
         let kind_label = match picker.kind {
@@ -874,7 +1021,7 @@ pub(crate) fn render_settings_modal(
     }
 
     if let Some(buf) = &modal.editing_prefix {
-        let popup = centered_rect(area, area.width.min(54).max(28), 5);
+        let popup = centered_rect(area, area.width.clamp(28, 54), 5);
         f.render_widget(Clear, popup);
         let text = vec![
             Line::from(Span::styled(
@@ -894,8 +1041,8 @@ pub(crate) fn render_settings_modal(
         return;
     }
 
-    let width = area.width.min(72).max(40);
-    let height = area.height.min(15).max(9);
+    let width = area.width.clamp(40, 72);
+    let height = area.height.clamp(9, 15);
     let popup = centered_rect(area, width, height);
     f.render_widget(Clear, popup);
 
@@ -934,7 +1081,12 @@ pub(crate) fn render_settings_modal(
         let pill_w = pill.width() as u16;
         if cursor_x < chunks[0].right() {
             modal.tab_hits.push((
-                Rect::new(cursor_x, chunks[0].y, pill_w.min(chunks[0].right() - cursor_x), 1),
+                Rect::new(
+                    cursor_x,
+                    chunks[0].y,
+                    pill_w.min(chunks[0].right() - cursor_x),
+                    1,
+                ),
                 sec,
             ));
         }
@@ -949,8 +1101,11 @@ pub(crate) fn render_settings_modal(
 
     let divider = "─".repeat(chunks[1].width as usize);
     f.render_widget(
-        Paragraph::new(Span::styled(divider, Style::default().fg(theme.border_subtle)))
-            .style(Style::default().bg(theme.popover)),
+        Paragraph::new(Span::styled(
+            divider,
+            Style::default().fg(theme.border_subtle),
+        ))
+        .style(Style::default().bg(theme.popover)),
         chunks[1],
     );
 
@@ -999,7 +1154,7 @@ pub(crate) fn render_help_modal(
         Line::from("  ,              Settings (tui.json + workspace.json)"),
         Line::from("  ? / d          This help / detach & quit"),
     ];
-    let width = area.width.min(68).max(36);
+    let width = area.width.clamp(36, 68);
     let height = area.height.min((lines.len() as u16 + 2).max(10));
     let popup = centered_rect(area, width, height);
     f.render_widget(Clear, popup);
@@ -1052,8 +1207,17 @@ mod tests {
 
     #[test]
     fn settings_section_steps_wrap_around() {
-        assert_eq!(SettingsSection::General.step(1), SettingsSection::Appearance);
-        assert_eq!(SettingsSection::General.step(-1), SettingsSection::Notifications);
-        assert_eq!(SettingsSection::Notifications.step(1), SettingsSection::General);
+        assert_eq!(
+            SettingsSection::General.step(1),
+            SettingsSection::Appearance
+        );
+        assert_eq!(
+            SettingsSection::General.step(-1),
+            SettingsSection::Notifications
+        );
+        assert_eq!(
+            SettingsSection::Notifications.step(1),
+            SettingsSection::General
+        );
     }
 }

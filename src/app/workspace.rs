@@ -13,6 +13,7 @@ use rex_rune::{
     connection::{
         AutoRetry, Command, HostCommand, HostConnection, HostModel, HumanClose, NewSession,
         Options, OwnMode,
+        block_ui::BlockUiExt,
         quiet_close::{self, Closing},
         session_close::{self, Blocks},
     },
@@ -1290,7 +1291,10 @@ impl Workspace {
     /// Take size ownership of the panes on screen, as the native Rex apps and multiplexers
     /// do: once per pane while this window has focus, and again each time it comes forward.
     /// Another client taking a pane back is left alone until then (or until input here).
+    /// A block this client cannot draw has nothing to own, and one that is down is claimed
+    /// once it is back.
     pub fn claim_visible(&mut self) {
+        let claimable = |b: &rexrs::api::session::LayerBlock| b.is_terminal_ui() && b.takes_calls();
         if !self.window_focused {
             return;
         }
@@ -1310,6 +1314,7 @@ impl Workspace {
                         layer.blocks.iter().filter_map(|block| {
                             let id = block.block_id.as_ref()?;
                             (block.owner.is_none()
+                                && claimable(block)
                                 && cx.model.terminals.contains_key(id)
                                 && rex_rune::layout::block_visible(window, layer, id)
                                 && !self.claimed.contains(&cx.key(id)))
@@ -1345,6 +1350,7 @@ impl Workspace {
             .layers
             .iter()
             .flat_map(|l| &l.blocks)
+            .filter(|b| claimable(b))
             .filter_map(|b| b.block_id.clone())
             .filter(|b| !self.claimed.contains(&(id, b.clone())))
             .collect();
@@ -3310,6 +3316,18 @@ impl Workspace {
                 },
             );
         };
+        let needs_terminal = matches!(
+            action,
+            PaneAction::Download
+                | PaneAction::InsertPath
+                | PaneAction::GoToDirectory
+                | PaneAction::ProgramResume
+        );
+        if needs_terminal && !self.is_terminal_pane(&target) {
+            self.close_panel(tx);
+            self.inform("That works only in a terminal pane.");
+            return;
+        }
         match action {
             PaneAction::Split(direction) => {
                 let layout = self.new_terminal(target.host);

@@ -5,6 +5,24 @@
 #![allow(clippy::doc_lazy_continuation, clippy::doc_overindented_list_items)]
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct Open {
+    /// The media types the flavor's blocks open, in lower case. Each is a full type such as
+    /// text/csv, a type with /* for all of its subtypes such as image/*, or */* for everything. A
+    /// directory is inode/directory. Skip a type you can't read and keep the rest of the claim.
+    #[serde(default, deserialize_with = "crate::api::nullable")]
+    pub types: Vec<String>,
+    /// Decides between claims that are equally specific: default goes before fallback. The more
+    /// specific type always goes first, so a text/csv claim at fallback goes before a text/plain
+    /// claim at default. Left out when it is default. Read a rank you don't know as default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank: Option<String>,
+    /// True if the flavor's blocks take several items of these types in one request. Left out when
+    /// they take one at a time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub many: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
 pub struct Flavor {
     /// The flavor's short name within its creator, such as shell.
     pub name: String,
@@ -18,6 +36,38 @@ pub struct Flavor {
     /// A JSON Schema for the options this flavor accepts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options_schema: Option<serde_json::Value>,
+    /// The kinds of user interface this flavor's blocks present, as in session.view, in the order
+    /// they prefer them. 'terminal' means a block serves the terminal data stream and the methods
+    /// and events a terminal renderer uses. More kinds may come later: skip a kind you don't know.
+    /// Left out when the blocks present none, and by servers that predate this member.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub ui: Vec<String>,
+    /// True if items can be dragged out of this flavor's blocks, as in session.view. Left out when
+    /// they can't, and by older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drag: Option<bool>,
+    /// What this flavor's blocks accept when items are dropped on them, as in session.view: kinds
+    /// of item such as file, and media types such as text/plain. Left out when they accept no
+    /// drops, and by older servers.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub drop: Vec<String>,
+    /// The types of item this flavor's blocks can open. The session uses them to choose a flavor
+    /// when it is asked to open an item without being told which block should show it. Left out
+    /// when the blocks claim no types, and by older servers.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub open: Vec<Open>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
@@ -80,6 +130,27 @@ pub struct Api {
     pub methods: std::collections::BTreeMap<String, Method>,
 }
 
+/// Why this creator can't make blocks right now, in the same words as a block's availability, such
+/// as plugin_crashed with the time of the next retry. Creating a block from it fails with
+/// block_unavailable until then. Left out when it can make blocks.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct Availability {
+    /// What the block is doing: 'starting' (calls wait for it to start) or 'unavailable' (calls
+    /// fail with block_unavailable). Treat a value you don't know as 'unavailable'.
+    pub state: String,
+    /// A short stable word that says why, such as plugin_crashed. More reasons may come later. Show
+    /// a reason you don't know as it is, or show message.
+    pub reason: String,
+    /// The reason as a short sentence for people, such as 'the plugin crashed'. Show it as it is.
+    /// It may be left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// When the server will next try to bring the block back by itself, as an RFC 3339 timestamp.
+    /// Left out when no time is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
 pub struct Creator {
     /// The creator's name, such as com.superlogical.terminal.
@@ -105,6 +176,15 @@ pub struct Creator {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub features: Vec<String>,
+    /// The block plugin that offers this creator, as rex.plugin names it in the configuration file.
+    /// Left out for a creator built into Rex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
+    /// Why this creator can't make blocks right now, in the same words as a block's availability,
+    /// such as plugin_crashed with the time of the next retry. Creating a block from it fails with
+    /// block_unavailable until then. Left out when it can make blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub availability: Option<Availability>,
 }
 
 /// The result of [`List`].
@@ -113,6 +193,11 @@ pub struct ListResponse {
     /// Every creator available, with its flavors and the API its blocks provide.
     #[serde(default, deserialize_with = "crate::api::nullable")]
     pub creators: Vec<Creator>,
+    /// Identifies this version of the list. It starts at zero when the server starts and goes up
+    /// each time the list changes. If a block_creators_changed event carries a higher number, call
+    /// block_creator.list again. Left out when it is zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
 }
 
 /// List the creators the server can make blocks with, and their flavors.
@@ -127,6 +212,13 @@ pub struct ListResponse {
 ///   Rex.app's command palette or pressing a key. Performing one calls the method with the
 ///   action's `args`, which are fixed values, not a schema like the `args` that `client.keymap`
 ///   lists for an action.
+/// - A creator that a block plugin offers names it in `plugin`. While the plugin is down, the
+///   creator stays listed with an `availability` that says why, such as `plugin_crashed`, and
+///   creating a block from it fails with `block_unavailable`. A creator built into Rex has
+///   neither.
+/// - The list can change while the server runs. Every connected client then receives a
+///   `block_creators_changed` event with the new `generation`. Call this method again when that
+///   number is higher than the one you have, and after every reconnect.
 ///
 /// Wire method: `block_creator.list`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]

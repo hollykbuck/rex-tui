@@ -183,7 +183,11 @@ impl HostModel {
     pub fn generated_title(&self, block: &str) -> Option<String> {
         let raw = self.programs.get(block)?;
         let clean = clean_program_name(raw);
-        let program = if clean.is_empty() { raw.as_str() } else { clean };
+        let program = if clean.is_empty() {
+            raw.as_str()
+        } else {
+            clean
+        };
         Some(match self.directory_of(block) {
             Some(dir) => format!("{program} - {dir}"),
             None => program.to_owned(),
@@ -443,7 +447,10 @@ mod tests {
                 "owner": {"pid": 39588, "name": "pwsh.exe"},
             })),
         );
-        assert_eq!(win_model.shown_title("b", true).as_deref(), Some("pwsh - ~"));
+        assert_eq!(
+            win_model.shown_title("b", true).as_deref(),
+            Some("pwsh - ~")
+        );
         assert_eq!(directory("/home/u/rex", None), "/home/u/rex");
         assert_eq!(
             directory("/", Some("/")),
