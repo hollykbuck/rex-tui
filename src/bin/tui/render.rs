@@ -380,15 +380,15 @@ pub(crate) fn render_vt_frame(
 }
 
 fn cell_style(cell: &Cell, default_fg: Color, default_bg: Color) -> Style {
+    // `terminal::Renderer` already resolves inverse video into `cell.fg`/`cell.bg`.
+    // An inverse cell with no program-set background still has its background in
+    // `cell.bg` (the swapped foreground), so use it instead of `default_bg`.
     let mut fg = rgb_color(cell.fg);
-    let mut bg = if cell.explicit_bg {
+    let bg = if cell.explicit_bg || cell.style.inverse {
         rgb_color(cell.bg)
     } else {
         default_bg
     };
-    if cell.style.inverse {
-        std::mem::swap(&mut fg, &mut bg);
-    }
     if fg == Color::Reset {
         fg = default_fg;
     }
@@ -885,11 +885,15 @@ fn render_display_panes(
 #[cfg(test)]
 mod tests {
     use super::{
-        format_tab_program_tag, is_agent_program, render_pane_banner, render_pane_message,
+        cell_style, format_tab_program_tag, is_agent_program, render_pane_banner,
+        render_pane_message,
     };
-    use crate::{snapshot::PaneBanner, theme::TuiTheme};
+    use crate::{
+        snapshot::PaneBanner,
+        theme::{TuiTheme, rgb_color},
+    };
     use ratatui::{Terminal, backend::TestBackend};
-    use rex_rune::chrome_theme::ChromeTheme;
+    use rex_rune::{chrome_theme::ChromeTheme, terminal::Cell};
 
     fn screen_text(terminal: &Terminal<TestBackend>) -> String {
         terminal
@@ -958,6 +962,45 @@ mod tests {
             text.contains("Block unavailable · plugin crashed"),
             "{text:?}"
         );
+    }
+
+    #[test]
+    fn inverse_cells_without_explicit_background_render_visible_contrast() {
+        // terminal::Renderer stores inverse video after swapping fg/bg and leaves
+        // explicit_bg false when the program did not set a background.
+        let default_fg = 0x00d0d0d0;
+        let default_bg = 0x00101010;
+        let cell = Cell {
+            text: "x".into(),
+            spacer_tail: false,
+            explicit_bg: false,
+            fg: default_bg,
+            bg: default_fg,
+            underline_color: None,
+            style: ghostty_vt::style::Style {
+                inverse: true,
+                ..Default::default()
+            },
+            link: None,
+        };
+        let style = cell_style(&cell, rgb_color(default_fg), rgb_color(default_bg));
+        assert_eq!(style.fg, Some(rgb_color(default_bg)));
+        assert_eq!(style.bg, Some(rgb_color(default_fg)));
+        assert_ne!(
+            style.fg, style.bg,
+            "selected reverse-video text must stay visible"
+        );
+
+        // A reverse cell with an explicit background preserves its swapped colours too.
+        let cell = Cell {
+            fg: 0x00224466,
+            bg: default_fg,
+            explicit_bg: true,
+            ..cell
+        };
+        let style = cell_style(&cell, rgb_color(default_fg), rgb_color(default_bg));
+        assert_eq!(style.fg, Some(rgb_color(0x00224466)));
+        assert_eq!(style.bg, Some(rgb_color(default_fg)));
     }
 
     #[test]
