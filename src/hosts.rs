@@ -655,6 +655,7 @@ mod tests {
             endpoint: endpoint.into(),
             remote_control: false,
             prompts: true,
+            pause_retries: false,
             collapsed: false,
             shell: None,
             shared: None,

@@ -1,5 +1,5 @@
 //! One owner per host, outside the Rex connection and its input fences.
-use super::{HostCommand, Shared, Startup};
+use super::{AutoRetry, HostCommand, Shared, Startup};
 use crate::{
     ports::{MAX_PORT_FORWARDS, PortForwardState as State, managed_forward_target},
     ssh::{Target, forward::Forward},
@@ -27,6 +27,7 @@ pub(super) struct ForwardManager<'a> {
     shared: &'a Shared,
     program: PathBuf,
     agent: watch::Sender<Option<PathBuf>>,
+    paused: watch::Sender<bool>,
     jobs: BTreeMap<u16, Job>,
 }
 
@@ -40,6 +41,7 @@ impl<'a> ForwardManager<'a> {
             shared,
             program,
             agent: watch::Sender::new(startup.ssh_auth_sock.clone()),
+            paused: watch::Sender::new(startup.auto_retry != AutoRetry::On),
             jobs: BTreeMap::new(),
         }
     }
@@ -85,6 +87,10 @@ impl<'a> ForwardManager<'a> {
                 self.agent.send_replace(socket.clone());
                 return false; // Rex's own SSH connection also needs the new agent.
             }
+            HostCommand::PauseRetries(paused) => {
+                self.paused.send_replace(*paused);
+                return false; // The Rex connection's own retries pause as well.
+            }
             _ => return false,
         }
         true
@@ -129,6 +135,7 @@ impl<'a> ForwardManager<'a> {
             remote,
             program: self.program.clone(),
             agent: self.agent.subscribe(),
+            paused: self.paused.subscribe(),
         };
         let (stop, stopped) = oneshot::channel();
         let shared = self.shared.clone();

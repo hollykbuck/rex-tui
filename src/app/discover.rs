@@ -508,6 +508,7 @@ impl Workspace {
             endpoint: endpoint.to_owned(),
             remote_control: false,
             prompts: true,
+            pause_retries: false,
             collapsed: false,
             shell: None,
             shared: None,

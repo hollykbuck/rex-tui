@@ -97,6 +97,40 @@ Ordinary attachment uses socket forwarding and never asks Rex to auto-start a
 server. No local Rex executable or Tailscale is required for SSH attachment; your
 OpenSSH configuration and aliases still apply.
 
+### Pause automatic retries
+
+When an `ssh://` host is unreachable or its connection drops, Rex Rune connects again
+on its own, a few seconds after each failure. A hardware security key that needs a
+touch would ask for one every time. **Pause automatic retries** makes such a host
+connect only when you ask. Turn it on in the host's right-click menu in the sidebar, or
+in **Edit host…** and the forms that add an `ssh://` host; **Resume automatic retries**
+in the same menu turns it off. Hosts with a `unix://` or `https://` endpoint do not
+have it.
+
+While it is on:
+
+- **At launch**, the host in front makes one attempt. Every other paused host makes
+  none and waits for Retry.
+- **When an attempt fails or the connection drops**, nothing more runs. The host says
+  **Paused** and "Automatic retries paused. Press Retry to connect.", with the last
+  error after it.
+- **Each request makes one attempt.** Retry (in the sidebar, the workspace, a pane or
+  Settings), **Reconnect host** and **Reconnect terminal** all count, and so does opening
+  a [session link](session-links.md) to the host. Pressing Retry again during the
+  attempt does not add another. Selecting the host only shows it.
+- **Changing or refreshing the SSH agent** does not start an attempt for the host.
+- **A port forward** to the host that drops shows "Automatic retries paused" with its
+  own Retry.
+
+Pausing keeps a live connection and lets an attempt already under way finish. Resuming
+connects a waiting host at once. One attempt starts `ssh` at least twice, first to
+find the Rex socket and then to forward it, so a key that needs a touch for every login
+can ask more than once per attempt.
+
+The choice is saved on this computer as `pause_retries` on the host in
+`workspace.json` and is never sent to a Rex server, including for hosts from Rex's
+shared host list.
+
 ### SSH agent
 
 On Linux and macOS, **Settings → Remote Hosts → SSH** lets you choose which SSH
@@ -122,7 +156,9 @@ stored. Rex Rune sets `SSH_AUTH_SOCK` in child `ssh` and SSH setup environments
 only (never `-o IdentityAgent`), so `IdentityAgent` in `~/.ssh/config` still
 takes precedence for hosts it names. When a chosen or refreshed agent answers
 with at least one key, disconnected `ssh://` hosts that failed SSH
-authentication retry immediately while already-connected hosts stay untouched.
+authentication retry immediately, except those with
+[automatic retries paused](#pause-automatic-retries), while already-connected hosts
+stay untouched.
 On Windows, the SSH section is omitted and any saved `ssh.agent` value is
 preserved untouched on disk.
 Discovery uses `server.status` listener metadata after a documented tailnet
@@ -201,5 +237,6 @@ A transport failure pauses input on affected panes; input is never replayed.
 Parsed output survives reconnects and session changes. TCP connections are probed
 when idle, so a server that dropped this client while the network was gone (a
 laptop asleep, for example) is noticed within about 30 seconds and the host and
-its terminals reconnect. **Reconnect terminal** in the pane menu resumes a single
+its terminals reconnect, unless its
+[automatic retries are paused](#pause-automatic-retries). **Reconnect terminal** in the pane menu resumes a single
 paused stream.

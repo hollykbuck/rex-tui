@@ -1924,6 +1924,7 @@ fn shared_write_collision_guards_upfront_pending_and_reply_time_preserve_unique_
             endpoint: "https://target.invalid".into(),
             remote_control: false,
             prompts: true,
+            pause_retries: false,
             collapsed: false,
             shell: None,
             shared: None,

@@ -24,6 +24,7 @@ const POLL: Duration = Duration::from_millis(100);
 const READY: Duration = Duration::from_secs(20);
 const STABLE: Duration = Duration::from_secs(60);
 const BACKOFF: [u64; 6] = [1, 2, 4, 8, 16, 30];
+const PAUSED: &str = "Automatic retries paused";
 const TAKEN: &str = "Local port in use";
 
 fn reconnect(attempt: usize, uptime: Option<Duration>) -> Option<(usize, Duration)> {
@@ -39,6 +40,8 @@ pub(crate) struct Forward {
     pub target: Target,
     pub program: PathBuf,
     pub agent: watch::Receiver<Option<PathBuf>>,
+    /// The host's automatic retries are paused: a dropped forward waits for Retry too.
+    pub paused: watch::Receiver<bool>,
     pub remote: u16,
 }
 
@@ -145,7 +148,7 @@ impl Forward {
 
     /// `None` means stopped by the person. A failure stays visible until Retry or Dismiss.
     pub async fn run(
-        self,
+        mut self,
         mut stop: oneshot::Receiver<()>,
         report: impl Fn(State),
     ) -> Option<&'static str> {
@@ -206,6 +209,7 @@ impl Forward {
                 }
                 Failure::Bind => return Some(TAKEN),
                 Failure::Permanent(reason) => return Some(reason),
+                Failure::Transient if *self.paused.borrow() => return Some(PAUSED),
                 Failure::Transient => {}
             }
             let Some((next, delay)) = reconnect(attempt, active.map(|since| since.elapsed()))
@@ -216,6 +220,7 @@ impl Forward {
             report(State::Reconnecting { local, attempt });
             tokio::select! {
                 _ = &mut stop => return None,
+                Ok(_) = self.paused.wait_for(|paused| *paused) => return Some(PAUSED),
                 _ = sleep(delay) => {}
             }
         }
@@ -490,6 +495,7 @@ PY
 "#,
         );
         let (_agent_tx, agent_rx) = watch::channel(None);
+        let (_pause_tx, paused) = watch::channel(false);
         let (stop_tx, stop_rx) = oneshot::channel();
         let (active_tx, active_rx) = oneshot::channel();
         let active_tx = Arc::new(Mutex::new(Some(active_tx)));
@@ -501,6 +507,7 @@ PY
             target: Target::parse("ssh://fixture").unwrap().unwrap(),
             program: fake_ssh,
             agent: agent_rx,
+            paused,
             remote: 9425,
         };
         let task = tokio::spawn(async move {

@@ -172,6 +172,7 @@ fn a_window_that_fell_back_to_a_host_keeps_another_windows_choice() {
                 endpoint: endpoint(i),
                 remote_control: false,
                 prompts: true,
+                pause_retries: false,
                 collapsed: false,
                 shell: None,
                 shared: None,

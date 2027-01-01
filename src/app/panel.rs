@@ -44,6 +44,8 @@ pub enum Intent {
     SwitchHost(usize),
     MovePaneTo(String),
     RetryHost(usize),
+    /// Pause or resume an `ssh://` host's automatic retries.
+    PauseRetries(HostId, bool),
     /// Open the sidebar host filter list.
     OpenHostFilter,
     /// Show every saved host in the sidebar, and close the filter list.
@@ -612,12 +614,26 @@ pub struct Panel {
     pub rename: Option<(SessionTarget, TextEdit)>,
     /// For `Form::AddHost`: whether to save the new host to Rex's shared host list (`hosts.put`).
     pub save_shared: bool,
+    /// For the host forms: **Pause automatic retries**, shown while the endpoint is `ssh://`.
+    pub pause_retries: bool,
     /// For `Form::EditHost` / `PanelKind::RemoveHost`: the host's `shared.id` when the panel
     /// opened, so a stale dialog cannot mutate a host whose shared link changed meanwhile.
     pub opened_shared_id: Option<String>,
 }
 
 impl Panel {
+    /// Whether this is a host form for a host reached over SSH, as its endpoint reads now.
+    pub fn edits_ssh_host(&self) -> bool {
+        match &self.kind {
+            PanelKind::Form(Form::AddSsh(_)) => true,
+            PanelKind::Form(Form::AddHost | Form::Discovered(_) | Form::EditHost(_)) => self
+                .inputs
+                .get(1)
+                .is_some_and(|endpoint| rex_rune::ssh::is_endpoint(endpoint.text.trim())),
+            _ => false,
+        }
+    }
+
     /// A finder row can move between pointer down and release. Give it a
     /// stable key distinct from the same terminal in the rail.
     pub fn entry_key(&self, index: usize, id: Option<&str>) -> String {
@@ -665,6 +681,7 @@ impl Panel {
             anchor_to: None,
             rename: None,
             save_shared: false,
+            pause_retries: false,
             opened_shared_id: None,
         }
     }
@@ -1011,9 +1028,9 @@ impl Workspace {
         entries
     }
 
-    /// A sidebar host header's menu, in groups: New session; Retry while offline and Start
-    /// personal server… when it applies; Default shell… and Edit host…; Remove host…, last and
-    /// destructive (not for the only host).
+    /// A sidebar host header's menu, in groups: New session; Retry while offline, Pause or
+    /// Resume automatic retries for an SSH host and Start personal server… when it applies;
+    /// Default shell… and Edit host…; Remove host…, last and destructive (not for the only host).
     fn host_entries(&self, host: usize) -> Vec<Entry> {
         let connected = self.hosts[host].model.connected;
         let mut create = Entry::new("New session", "", "", Intent::CreateOn(host, None));
@@ -1023,6 +1040,17 @@ impl Workspace {
             entries.push(
                 Entry::new("Retry connection", "", "", Intent::RetryHost(host)).in_section(1),
             );
+        }
+        let saved = &self.settings.hosts[host];
+        if rex_rune::ssh::is_endpoint(&saved.endpoint) {
+            let pause = !saved.pause_retries;
+            let label = if pause {
+                "Pause automatic retries"
+            } else {
+                "Resume automatic retries"
+            };
+            let intent = Intent::PauseRetries(self.hosts[host].id, pause);
+            entries.push(Entry::new(label, "", "", intent).in_section(1));
         }
         if self.can_start_ssh(host) {
             entries.push(

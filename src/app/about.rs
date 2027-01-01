@@ -114,6 +114,8 @@ fn kind(endpoint: &str) -> &'static str {
 pub(super) fn state(host: &HostModel) -> &'static str {
     if host.connected {
         "connected"
+    } else if host.awaits_retry() {
+        "automatic retries paused"
     } else if let Some(problem) = &host.ssh_problem {
         match problem {
             rex_rune::ssh::Problem::UnknownKey => "host key not trusted",
@@ -503,6 +505,7 @@ mod tests {
             endpoint: endpoint.into(),
             remote_control: false,
             prompts: true,
+            pause_retries: false,
             collapsed: false,
             shell: None,
             shared: None,

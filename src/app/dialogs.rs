@@ -278,6 +278,41 @@ fn form(s: &Workspace, form: &Form) -> El {
                 .wrap(),
         );
     }
+    if panel.edits_ssh_host() {
+        let label = "Pause automatic retries";
+        body = body.child(
+            col()
+                .key("pause-retries-row")
+                .w_full()
+                .gap(4.)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(12.)
+                        .child(text(label).font(ui(13.)).color(rgb(ink())).grow(1.))
+                        .child(
+                            Switch::new(panel.pause_retries)
+                                .flat()
+                                .label(label)
+                                .hide_label()
+                                .on_toggle(|s: &mut Workspace| {
+                                    if let Some(panel) = &mut s.panel {
+                                        panel.pause_retries = !panel.pause_retries;
+                                    }
+                                })
+                                .build(k)
+                                .key("pause-retries"),
+                        ),
+                )
+                .child(
+                    text("For hardware security keys that need a touch. When this host disconnects, Rex Rune connects again only when you press Retry.")
+                        .font(ui(12.))
+                        .color(rgb(muted_on_popover()))
+                        .wrap(),
+                ),
+        );
+    }
     if let Form::DownloadFolder = form {
         body = body.child(
             text("Where Download file… saves. Empty uses the system's Downloads folder. The folder must exist; nothing is overwritten.")

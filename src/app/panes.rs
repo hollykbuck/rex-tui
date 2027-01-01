@@ -14,7 +14,7 @@ use super::{
     tab_icons,
     term::{self, CursorLook, GridLook, Metrics, MouseGesture},
     theme::*,
-    widgets::{Pill, glyph, pill},
+    widgets::{Pill, glyph, offline_word, pill},
     workspace::{DividerDrag, Workspace},
 };
 use rex_rune::{
@@ -411,14 +411,21 @@ fn strip_in(s: &Workspace, cx: SlotCtx<'_>, block: &str, width: f32, m: &Metrics
         return None;
     }
     let hidden = t.hidden_rows(m.cell);
-    let mut reason = "Reconnecting · input paused".to_owned();
+    let mut reason = if cx.model.awaits_retry() {
+        "Automatic retries paused · input paused"
+    } else {
+        "Reconnecting · input paused"
+    }
+    .to_owned();
     if hidden > 0 {
         reason.push_str(&format!(
             " · {hidden} row{} hidden",
             if hidden == 1 { "" } else { "s" }
         ));
     }
-    let help = if status.status.is_empty() {
+    let help = if cx.model.awaits_retry() {
+        format!("{reason} · {}", cx.model.status_line())
+    } else if status.status.is_empty() {
         reason.clone()
     } else {
         format!("{reason} · {}", status.status)
@@ -1167,7 +1174,7 @@ fn empty_in(s: &Workspace, cx: SlotCtx<'_>) -> El {
             match s.slot_state(slot).unwrap_or(SlotState::Vacant) {
                 SlotState::Offline => (
                     "Host unavailable",
-                    cx.model.status.clone(),
+                    cx.model.status_line(),
                     (Intent::RetryHost(host), "Retry connection"),
                     None,
                 ),
@@ -1267,7 +1274,7 @@ fn empty_in(s: &Workspace, cx: SlotCtx<'_>) -> El {
     let (title, detail, label, intent) = if !model.connected {
         (
             unavailable.as_str(),
-            model.status.clone(),
+            model.status_line(),
             "Retry connection",
             Intent::Retry,
         )
@@ -1789,7 +1796,13 @@ fn slot_header(s: &Workspace, cx: SlotCtx<'_>, height: f32, clear: f32, m: &Metr
     let (tabs, tab_minimum) = super::tab_rail::slot_tabs(s, cx, id);
     let reconnecting = !cx.model.connected && width >= 202.;
     let extra = if reconnecting {
-        rune::text::measure("Reconnecting", &[], medium(11.5), None).0 + 3.
+        rune::text::measure(
+            offline_word(cx.model, "Reconnecting"),
+            &[],
+            medium(11.5),
+            None,
+        )
+        .0 + 3.
     } else if merged.is_some() {
         // Three pane actions and the divider precede the slot controls.
         pane_header::action_width(3)
@@ -1990,7 +2003,7 @@ fn slot_header(s: &Workspace, cx: SlotCtx<'_>, height: f32, clear: f32, m: &Metr
     };
     let header = header
         .children(reconnecting.then(|| {
-            text("Reconnecting")
+            text(offline_word(cx.model, "Reconnecting"))
                 .font(medium(11.5))
                 .color(rgb(p.warning_on_chip))
         }))

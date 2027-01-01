@@ -27,13 +27,15 @@ pub enum PendingSharedWrite {
     Add {
         label: String,
         endpoint: String,
+        /// Kept on this client's row; never part of the shared record.
+        pause_retries: bool,
         source_endpoint: String,
     },
     Edit {
         shared_id: String,
         source_endpoint: String,
-        shell: Option<String>,
-        apply_shell: bool,
+        /// Saved on this client's row once the server confirms.
+        local: Option<LocalEdit>,
         shell_changed: bool,
         previous_endpoint: String,
         next_endpoint: String,
@@ -48,6 +50,13 @@ pub enum PendingSharedWrite {
         /// leave a stale `self_removed` entry.
         applied: bool,
     },
+}
+
+/// What Edit host changes on this client alone; none of it is sent to the shared list.
+#[derive(Clone, Debug)]
+pub struct LocalEdit {
+    pub shell: Option<String>,
+    pub pause_retries: bool,
 }
 
 impl PendingSharedWrite {
@@ -255,7 +264,12 @@ impl Workspace {
 
     /// Send an epoch-scoped `hosts.put` to add a new stored shared host. Does not mutate
     /// `settings.hosts` until the server confirms.
-    pub fn start_shared_add(&mut self, label: String, endpoint: String) -> Result<(), String> {
+    pub fn start_shared_add(
+        &mut self,
+        label: String,
+        endpoint: String,
+        pause_retries: bool,
+    ) -> Result<(), String> {
         if !self.can_save_shared_host() {
             return Err(
                 "Local Rex server is not ready to save shared hosts. Turn off \"Save to shared Rex host list\" to add locally, or reconnect first."
@@ -275,6 +289,7 @@ impl Workspace {
             PendingSharedWrite::Add {
                 label,
                 endpoint,
+                pause_retries,
                 source_endpoint,
             },
         );
@@ -297,8 +312,7 @@ impl Workspace {
         index: usize,
         label: String,
         endpoint: String,
-        shell: Option<String>,
-        apply_shell: bool,
+        local: Option<LocalEdit>,
         ssh_review_endpoint: Option<String>,
     ) -> Result<(), String> {
         if let Some(reason) = self.shared_write_blocked(index) {
@@ -326,7 +340,9 @@ impl Workspace {
         let source_endpoint = self.settings.hosts[source_idx].endpoint.clone();
         let epoch = self.hosts[source_idx].model.connection_epoch;
         let previous_endpoint = self.settings.hosts[index].endpoint.clone();
-        let shell_changed = apply_shell && self.settings.hosts[index].shell != shell;
+        let shell_changed = local
+            .as_ref()
+            .is_some_and(|local| self.settings.hosts[index].shell != local.shell);
         let payload = hosts::build_put_update(&record, &label, &previous_endpoint, &endpoint);
         let id = self.alloc_shared_write_id();
         self.shared_hosts.pending_writes.insert(
@@ -334,8 +350,7 @@ impl Workspace {
             PendingSharedWrite::Edit {
                 shared_id: link.id,
                 source_endpoint,
-                shell,
-                apply_shell,
+                local,
                 shell_changed,
                 previous_endpoint,
                 next_endpoint: endpoint,
@@ -414,6 +429,7 @@ impl Workspace {
                 (
                     PendingSharedWrite::Add {
                         endpoint,
+                        pause_retries,
                         source_endpoint,
                         ..
                     },
@@ -441,6 +457,9 @@ impl Workspace {
                         })
                     }) {
                         self.settings.hosts[existing].label = record.label;
+                        if pause_retries {
+                            self.set_pause_retries(existing, true);
+                        }
                         // Under an open workspace the focused slot's host stays in front.
                         if !self.slots.in_workspace() {
                             self.active = existing;
@@ -465,6 +484,9 @@ impl Workspace {
                         {
                             self.settings.hosts[existing].label = record.label;
                             self.settings.hosts[existing].shared = Some(link);
+                            if pause_retries {
+                                self.set_pause_retries(existing, true);
+                            }
                             if !self.slots.in_workspace() {
                                 self.active = existing;
                             }
@@ -480,6 +502,7 @@ impl Workspace {
                                 endpoint: chosen_endpoint,
                                 remote_control: false,
                                 prompts: true,
+                                pause_retries,
                                 collapsed: false,
                                 shell: None,
                                 shared: Some(link),
@@ -497,8 +520,7 @@ impl Workspace {
                     PendingSharedWrite::Edit {
                         shared_id,
                         source_endpoint,
-                        shell,
-                        apply_shell,
+                        local,
                         previous_endpoint,
                         next_endpoint,
                         ssh_review_endpoint,
@@ -543,8 +565,9 @@ impl Workspace {
                             self.stop_install_for_host(row_idx);
                             let host = &mut self.settings.hosts[row_idx];
                             host.label = record.label;
-                            if apply_shell {
-                                host.shell = shell;
+                            if let Some(local) = local {
+                                host.shell = local.shell;
+                                host.pause_retries = local.pause_retries;
                             }
                             host.remote_control = false;
                             let old =
@@ -573,8 +596,9 @@ impl Workspace {
                             endpoint_applied = true;
                         } else {
                             self.settings.hosts[row_idx].label = record.label;
-                            if apply_shell {
-                                self.settings.hosts[row_idx].shell = shell;
+                            if let Some(local) = local {
+                                self.settings.hosts[row_idx].shell = local.shell;
+                                self.set_pause_retries(row_idx, local.pause_retries);
                             }
                             endpoint_applied = !endpoint_changed;
                         }
@@ -821,7 +845,8 @@ impl Workspace {
                         self.settings
                             .sidebar_host_filter
                             .replace_endpoint(&old, &new_endpoint);
-                        let state = self.spawn_host(upd.index, false);
+                        // Another client changed the address, so nobody here asked to connect.
+                        let state = self.spawn_host_with(upd.index, false, true);
                         let new_id = state.id;
                         let old_state = std::mem::replace(&mut self.hosts[upd.index], state);
                         let removed = old_state.id;
@@ -901,6 +926,7 @@ impl Workspace {
                         endpoint: add.endpoint,
                         remote_control: false,
                         prompts: true,
+                        pause_retries: false,
                         collapsed: false,
                         shell: None,
                         shared: Some(add.shared),

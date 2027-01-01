@@ -666,3 +666,11 @@ impl ScrollFx {
         )
     }
 }
+
+/// The trouble word for a disconnected host: "Paused" while it waits for Retry, else `word`.
+pub(super) fn offline_word(
+    model: &rex_rune::connection::HostModel,
+    word: &'static str,
+) -> &'static str {
+    if model.awaits_retry() { "Paused" } else { word }
+}

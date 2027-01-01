@@ -8,7 +8,7 @@ use super::{
     panel::Intent,
     tab_rail,
     theme::*,
-    widgets::{chrome_button, chrome_button_in, glyph},
+    widgets::{chrome_button, chrome_button_in, glyph, offline_word},
     window_controls,
     workspace::Workspace,
 };
@@ -271,7 +271,7 @@ pub(super) fn identity(s: &Workspace, budget: &Budget) -> El {
     let detail = if workspace.is_some() || s.first_run() {
         None
     } else if !model.connected {
-        Some(("Reconnecting", p.warning_on_chip))
+        Some((offline_word(model, "Reconnecting"), p.warning_on_chip))
     } else if !tight && s.hosts.iter().filter(|h| h.model.connected).count() > 1 {
         Some((host.as_str(), p.muted_on_track))
     } else {

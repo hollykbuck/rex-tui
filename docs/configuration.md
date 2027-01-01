@@ -57,10 +57,17 @@ Preferences are stored as JSON in `$XDG_CONFIG_HOME/rex-rune/workspace.json`
 (default `~/.config/rex-rune/workspace.json`; on macOS
 `~/Library/Application Support/rex-rune/workspace.json`). The file holds:
 
+<<<<<<< HEAD
 - saved hosts (label, endpoint, collapsed state, optional default shell), the last
   host and session per host, whether the sidebar is open and its width, and the
   last non-maximized window size in points (`window_size`, saved after resizing
   settles for one second);
+=======
+- saved hosts (label, endpoint, optional default shell and their other choices).
+  `pause_retries` is `true` on an `ssh://` host that connects only when you press
+  Retry, for hardware keys that need a touch, and is omitted otherwise; see
+  [Pause automatic retries](hosts.md#pause-automatic-retries);
+>>>>>>> 14042a3c (Hosts: pause automatic retries for SSH hosts (#508))
 - tab position (`vertical_tabs` and `tabs_by_state`), pane density (`pane_density`: `"compact"` or
   `"comfortable"`, the default), pane headers (`pane_header`: `"auto"`, the
   default, `"always"`, `"on_hover"` or `"hidden"`; an unknown value is Auto),

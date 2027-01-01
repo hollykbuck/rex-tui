@@ -11,7 +11,7 @@ use super::{
 };
 use rex_rune::{
     connection::{
-        Command, HostCommand, HostConnection, HostModel, HumanClose, NewSession,
+        AutoRetry, Command, HostCommand, HostConnection, HostModel, HumanClose, NewSession,
         Options, OwnMode,
         quiet_close::{self, Closing},
         session_close::{self, Blocks},
@@ -346,7 +346,7 @@ impl Workspace {
             handle,
             terminal_family,
             env_endpoint().as_deref(),
-            Self::connect_host,
+            Self::launch_host,
         )
     }
 
@@ -401,6 +401,7 @@ impl Workspace {
                 endpoint,
                 remote_control: false,
                 prompts: true,
+                pause_retries: false,
                 collapsed: false,
                 shell: None,
                 shared: None,
@@ -652,6 +653,13 @@ impl Workspace {
         this
     }
 
+    /// A launch connects every saved host, except that one with paused retries (#506) waits
+    /// for Retry unless it is the host in front.
+    pub(super) fn launch_host(&mut self, index: usize, explicit: bool) {
+        let state = self.spawn_host_with(index, explicit, index != self.active);
+        self.hosts.push(state);
+    }
+
     pub(super) fn connect_host(&mut self, index: usize, explicit: bool) {
         let state = self.spawn_host(index, explicit);
         self.hosts.push(state);
@@ -680,6 +688,17 @@ impl Workspace {
 
     /// A connection to saved host `index` under a fresh id, with its wake thread.
     pub(super) fn spawn_host(&mut self, index: usize, explicit: bool) -> HostState {
+        self.spawn_host_with(index, explicit, false)
+    }
+
+    /// [`Self::spawn_host`]; `unasked` when no person asked for this connection, which a host
+    /// with paused retries then leaves to Retry.
+    pub(super) fn spawn_host_with(
+        &mut self,
+        index: usize,
+        explicit: bool,
+        unasked: bool,
+    ) -> HostState {
         let host = &self.settings.hosts[index];
         let watch_shared = self.settings.sync_shared_hosts && self.is_shared_source(index);
         let cli = explicit && index == self.active;
@@ -695,6 +714,11 @@ impl Workspace {
             self.ssh_agent_socket(),
             host.prompts,
             self.tailnet_relay.dial_for(&host.endpoint),
+            match (host.pauses_retries(), unasked) {
+                (false, _) => AutoRetry::On,
+                (true, false) => AutoRetry::Paused,
+                (true, true) => AutoRetry::PausedUntilAsked,
+            },
         );
         let _ = connection
             .commands
@@ -874,6 +898,19 @@ impl Workspace {
             }
             self.update_visibility();
         }
+        self.save();
+    }
+
+    /// Pause or resume automatic retries for a saved `ssh://` host. Local to this client.
+    pub(super) fn set_pause_retries(&mut self, index: usize, pause: bool) {
+        let Some(host) = self.settings.hosts.get_mut(index) else {
+            return;
+        };
+        if host.pause_retries == pause {
+            return;
+        }
+        host.pause_retries = pause;
+        self.send(index, HostCommand::PauseRetries(pause));
         self.save();
     }
 
@@ -2131,6 +2168,14 @@ impl Workspace {
     }
 
     pub fn terminal_command(&mut self, key: &(HostId, String), command: Command) {
+        // A pane's Retry has no stream to resume while its host waits to be asked.
+        if matches!(command, Command::Reconnect)
+            && let Some(host) = self.host_index(key.0)
+            && self.hosts[host].model.awaits_retry()
+        {
+            self.send(host, HostCommand::Reconnect);
+            return;
+        }
         if let Some(term) = self.terminals.get_mut(key) {
             term.send(command);
         }
@@ -2427,6 +2472,11 @@ impl Workspace {
                 self.open_panel(PanelKind::Hosts(query), &title, &[])
             }
             Intent::RetryHost(host) => self.send(host, HostCommand::Reconnect),
+            Intent::PauseRetries(id, pause) => {
+                if let Some(host) = self.host_index(id) {
+                    self.set_pause_retries(host, pause);
+                }
+            }
             Intent::OpenHostFilter => self.open_host_filter(tx),
             Intent::HostFilterAll => self.set_host_filter(HostFilter::All, tx),
             Intent::HostFilterOnline => self.set_host_filter(HostFilter::Online, tx),
@@ -2695,6 +2745,7 @@ impl Workspace {
                 );
                 if let Some(panel) = &mut self.panel {
                     panel.opened_shared_id = opened_shared_id;
+                    panel.pause_retries = h.pause_retries;
                 }
             }
             Intent::RemoveHost(host) => {
@@ -2776,7 +2827,11 @@ impl Workspace {
     pub fn host_menu(&mut self, host: usize, anchor: (f32, f32)) {
         let mut title = self.settings.hosts[host].label.clone();
         if !self.hosts[host].model.connected {
-            title.push_str(" · Offline");
+            title.push_str(" · ");
+            title.push_str(super::widgets::offline_word(
+                &self.hosts[host].model,
+                "Offline",
+            ));
         }
         let scale = self.ui_scale();
         self.open_panel(PanelKind::Host(host), &title, &[]);
@@ -3830,6 +3885,12 @@ impl Workspace {
                     return;
                 }
                 let save_shared = self.panel.as_ref().is_some_and(|p| p.save_shared);
+                // Hidden for other endpoints, so a choice made before the endpoint changed
+                // away from SSH is not saved.
+                let pause_retries = self
+                    .panel
+                    .as_ref()
+                    .is_some_and(|p| p.pause_retries && p.edits_ssh_host());
                 let target = self.panel.as_ref().and_then(|p| p.target.clone());
                 let tab = self.panel.as_ref().and_then(|p| p.tab.clone());
                 let back = self.settings_back();
@@ -3891,9 +3952,11 @@ impl Workspace {
                         ),
                     },
                     Form::AddHost if save_shared => {
-                        if let Err(reason) =
-                            self.start_shared_add(values[0].clone(), values[1].clone())
-                        {
+                        if let Err(reason) = self.start_shared_add(
+                            values[0].clone(),
+                            values[1].clone(),
+                            pause_retries,
+                        ) {
                             self.notify(reason);
                         }
                     }
@@ -3903,6 +3966,7 @@ impl Workspace {
                             endpoint: values[1].clone(),
                             remote_control: false,
                             prompts: true,
+                            pause_retries,
                             collapsed: false,
                             shell: None,
                             shared: None,
@@ -3920,6 +3984,7 @@ impl Workspace {
                                 endpoint,
                                 remote_control: false,
                                 prompts: true,
+                                pause_retries,
                                 collapsed: false,
                                 shell: None,
                                 shared: None,
@@ -3938,14 +4003,24 @@ impl Workspace {
                                 host,
                                 values[0].clone(),
                                 values[1].clone(),
-                                shell,
-                                true,
+                                Some(super::shared_hosts::LocalEdit {
+                                    shell,
+                                    pause_retries,
+                                }),
                                 None,
                             ) {
                                 self.notify(reason);
                             }
                         } else {
+                            // A new endpoint gets a new connection, which starts with the
+                            // choice; otherwise the running one is told.
+                            if let Some(saved) = self.settings.hosts.get_mut(host)
+                                && saved.endpoint != values[1]
+                            {
+                                saved.pause_retries = pause_retries;
+                            }
                             self.edit_host(host, values[0].clone(), values[1].clone(), shell);
+                            self.set_pause_retries(host, pause_retries);
                         }
                     }
                 }

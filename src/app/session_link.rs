@@ -106,6 +106,10 @@ impl Workspace {
         });
         if !self.settle_session_link(tx) {
             let label = self.settings.hosts[index].label.clone();
+            // Opening the link asks for this host, so one that waits for Retry tries once.
+            if self.hosts[index].model.awaits_retry() {
+                self.send(index, rex_rune::connection::HostCommand::Reconnect);
+            }
             self.inform(format!("Opening the link once {label} is connected."));
             tx.wake_after(WAIT);
         }

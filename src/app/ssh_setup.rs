@@ -161,14 +161,9 @@ impl Workspace {
                 ));
                 return;
             }
-            if let Err(reason) = self.start_shared_edit(
-                host,
-                saved.label,
-                proposed,
-                saved.shell,
-                false,
-                Some(endpoint.to_owned()),
-            ) {
+            if let Err(reason) =
+                self.start_shared_edit(host, saved.label, proposed, None, Some(endpoint.to_owned()))
+            {
                 self.inform(reason);
             }
             return;

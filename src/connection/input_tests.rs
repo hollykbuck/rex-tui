@@ -184,6 +184,7 @@ pub(super) async fn live_pane() -> (TcpListener, HostConnection, Ws) {
             None,
             true,
             transport::DialContext::direct(),
+            AutoRetry::On,
         );
         let control = start_control(&listener).await;
         spawn_data_server(accept(&listener, wire::PROTOCOL).await);
@@ -288,6 +289,7 @@ async fn local_echo_enter_reply_and_post_ack_data_allow_typing_again() {
         None,
         true,
         transport::DialContext::direct(),
+        AutoRetry::On,
     );
     host.model.lock().unwrap().rtt.enable(true);
     let mut control = start_control(&listener).await;

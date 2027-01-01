@@ -506,6 +506,11 @@ fn check_script(socket: &str) -> String {
     )
 }
 
+/// Whether `endpoint` is reached over SSH, whatever else is wrong with it.
+pub fn is_endpoint(endpoint: &str) -> bool {
+    endpoint.starts_with("ssh://")
+}
+
 /// A running `ssh -L` forward. Dropping it ends the forward.
 pub struct Tunnel {
     child: tokio::process::Child,

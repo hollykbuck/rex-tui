@@ -981,6 +981,7 @@ fn font_fallback_on_the_command_line_overrides_the_saved_list_until_the_list_cha
             endpoint: endpoint.into(),
             remote_control: false,
             prompts: true,
+            pause_retries: false,
             collapsed: false,
             shell: None,
             shared: None,

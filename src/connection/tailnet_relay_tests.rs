@@ -285,6 +285,7 @@ async fn control_and_data_go_through_the_local_server_with_tls_to_the_saved_name
             None,
             false,
             dial.clone(),
+            AutoRetry::On,
         );
         connected(&host).await;
         let mut data = transport::socket_via(&dial, ENDPOINT, "/api/data", wire::PROTOCOL)
@@ -470,6 +471,7 @@ async fn a_relay_appearing_ends_a_saved_tailnet_hosts_reconnect_wait() {
         None,
         false,
         dial_through(&board),
+        AutoRetry::On,
     );
     // No relay yet: the direct attempt fails and the worker waits to retry.
     until(&host, |m| m.status.starts_with("Disconnected")).await;
@@ -529,6 +531,7 @@ async fn a_relay_offered_while_an_attempt_fails_ends_the_wait_after_it() {
         None,
         false,
         dial_through(&board),
+        AutoRetry::On,
     );
     let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), first.accept())
         .await
