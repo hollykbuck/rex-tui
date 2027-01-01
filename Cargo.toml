@@ -1,6 +1,6 @@
 [package]
 name = "rex-tui"
-version = "0.22.2"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"

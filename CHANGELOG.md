@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.0 - 2027-01-01
 
 ### Project cleanup
 
@@ -10,7 +10,7 @@
   directories moved directly to `rex-tui` with no legacy migration.
 - Replaced upstream documentation with TUI usage, configuration and development
   docs; retained protocol API compatibility records.
-- Simplified CI and packaging to the TUI binary and GitHub Releases.
+- Simplified CI and packaging to the Linux x86_64 TUI binary and GitHub Releases.
 
 ### TUI
 
