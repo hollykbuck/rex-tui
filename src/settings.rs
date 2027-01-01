@@ -1123,8 +1123,8 @@ enum Listed {
 }
 
 /// Merges one list by item identity: drops what this window removed, merges the fields it
-/// changed into the file's copy, adds what it added after its predecessor, and keeps the rest
-/// of the file's items in their order.
+/// changed into the file's copy, puts the items it reordered in its order, adds what it added
+/// after its predecessor, and keeps the rest of the file's items in their order.
 fn merge_list(
     disk: &mut Map<String, Value>,
     key: &str,
@@ -1182,19 +1182,9 @@ fn merge_list(
         }
         merged.push((id, item));
     }
-    for (index, (id, item)) in next.iter().enumerate() {
-        if find(&base, id).is_some() || merged.iter().any(|(seen, _)| seen == id) {
-            continue;
-        }
-        let at = next[..index]
-            .iter()
-            .rev()
-            .find_map(|(before, _)| merged.iter().position(|(seen, _)| seen == before))
-            .map_or(0, |position| position + 1);
-        merged.insert(at, (id.clone(), (*item).clone()));
-    }
-    // A list this window reordered (Move up and down) keeps its order for the items it had
-    // before and still has; where another window's additions sit stays theirs.
+    // A list this window reordered (Move up and down, a dragged host) keeps its order for the
+    // items it had before and still has; where another window's additions sit stays theirs.
+    // Before this window's own additions, which each go after their predecessor in that order.
     let reordered = |list: &[(Value, &Value)]| {
         list.iter()
             .filter(|(id, _)| find(&base, id).is_some() && find(&next, id).is_some())
@@ -1220,6 +1210,17 @@ fn merge_list(
                 merged[place] = item;
             }
         }
+    }
+    for (index, (id, item)) in next.iter().enumerate() {
+        if find(&base, id).is_some() || merged.iter().any(|(seen, _)| seen == id) {
+            continue;
+        }
+        let at = next[..index]
+            .iter()
+            .rev()
+            .find_map(|(before, _)| merged.iter().position(|(seen, _)| seen == before))
+            .map_or(0, |position| position + 1);
+        merged.insert(at, (id.clone(), (*item).clone()));
     }
     let merged: Vec<Value> = merged.into_iter().map(|(_, item)| item).collect();
     if merged.is_empty() {
@@ -2594,6 +2595,70 @@ mod tests {
         let endpoints: Vec<_> = saved.hosts.iter().map(|h| h.endpoint.as_str()).collect();
         assert_eq!(endpoints, [E1, "unix:///run/rex-three.sock"]);
         assert!(!saved.hosts[0].remote_control);
+    }
+
+    #[test]
+    fn a_reordered_host_list_is_saved_beside_another_windows_changes() {
+        const E3: &str = "unix:///run/rex-three.sock";
+        const E4: &str = "unix:///run/rex-four.sock";
+        const E5: &str = "unix:///run/rex-five.sock";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let endpoints = |path: &Path| -> Vec<String> {
+            let saved = Settings::load(path).unwrap();
+            saved.hosts.into_iter().map(|h| h.endpoint).collect()
+        };
+        let mut initial = two_hosts();
+        initial.hosts[1].remote_control = true;
+        initial.hosts.extend([host(E3, false), host(E4, false)]);
+        initial.save(&path).unwrap();
+        let mut a = Settings::load(&path).unwrap();
+        let mut b = Settings::load(&path).unwrap();
+
+        // Nothing but the order changes, and that alone is written.
+        let moved = a.hosts.remove(0);
+        a.hosts.insert(2, moved);
+        a.save_merged(&path).unwrap();
+        assert_eq!(endpoints(&path), [E2, E3, E1, E4]);
+
+        // The other window still holds the old order. What it saves next, about a host or
+        // not, is no wish to go back to it, and its additions and removals land in the new one.
+        b.font_size = 19.;
+        b.hosts[1].remote_control = false;
+        b.hosts.remove(2);
+        b.hosts.push(host(E5, false));
+        b.save_merged(&path).unwrap();
+        assert_eq!(endpoints(&path), [E2, E1, E4, E5]);
+
+        // The first window moves a host the other revoked consent for, and lists one the
+        // other removed: neither comes back.
+        let moved = a.hosts.remove(0);
+        a.hosts.push(moved);
+        a.save_merged(&path).unwrap();
+        assert_eq!(endpoints(&path), [E1, E4, E2, E5]);
+        let saved = Settings::load(&path).unwrap();
+        assert!(saved.hosts.iter().all(|h| !h.remote_control));
+
+        // Both reorder: the last to save has its order.
+        b.hosts.swap(0, 1);
+        b.save_merged(&path).unwrap();
+        assert_eq!(endpoints(&path), [E2, E1, E4, E5]);
+    }
+
+    #[test]
+    fn a_host_added_and_moved_past_in_one_save_stays_where_it_was_put() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        two_hosts().save(&path).unwrap();
+        // A host named at launch is in the list but in no save yet when the first host is
+        // moved under the second.
+        let mut settings = Settings::load(&path).unwrap();
+        settings.hosts.push(host("unix:///run/launch.sock", false));
+        settings.hosts.swap(0, 1);
+        settings.save_merged(&path).unwrap();
+        let saved = Settings::load(&path).unwrap();
+        let endpoints: Vec<_> = saved.hosts.iter().map(|h| h.endpoint.as_str()).collect();
+        assert_eq!(endpoints, [E2, E1, "unix:///run/launch.sock"]);
     }
 
     #[test]
