@@ -675,7 +675,11 @@ pub(crate) fn execute_tab_menu_action(
                 });
             }
             1 => {
-                let label = menu.label.clone();
+                let label = if menu.default_title {
+                    String::new()
+                } else {
+                    menu.label.clone()
+                };
                 state.tab_menu = Some(TabMenuState {
                     renaming: Some(label),
                     ..menu
@@ -741,6 +745,7 @@ pub(crate) fn open_tab_menu(
     session: String,
     window: Option<String>,
     label: String,
+    default_title: bool,
     x: u16,
     y: u16,
 ) {
@@ -755,6 +760,7 @@ pub(crate) fn open_tab_menu(
         popup: Rect::default(),
         list,
         renaming: None,
+        default_title,
     });
 }
 

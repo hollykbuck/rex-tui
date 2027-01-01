@@ -84,14 +84,15 @@ fn title_dir_and_hold_shape_the_session_without_a_command() {
         .new_session(None)
         .unwrap();
     assert_eq!(
-        (untitled.label, untitled.tab_label.as_deref()),
-        (None, Some(DEFAULT_TAB_LABEL)),
-        "the server names the session; the tab shows its program's title"
+        (untitled.label.as_deref(), untitled.tab_label.as_deref()),
+        (None, None),
+        "the server names the session and its tab, which shows its program's title (#523)"
     );
     let parse_new = parse(&["rex-rune", "--new", "work"]).unwrap();
     assert_eq!(
-        parse_new.new_session(None).unwrap().tab_label.as_deref(),
-        Some(DEFAULT_TAB_LABEL)
+        parse_new.new_session(None).unwrap().tab_label,
+        None,
+        "--new names the session, never its tab"
     );
     assert!(
         !parse_new.creates_launch_session(),
@@ -299,6 +300,65 @@ fn session_create_params_carry_only_what_was_given() {
                 "shell":"zsh","theme":{"background":"#001528"},
                 "command":["tail","-f","a b"],"exit":{"on_completion":false},"cwd":"/srv/app"}}}}]})
     );
+}
+
+#[test]
+fn only_a_title_labels_the_tab_of_a_launched_session() {
+    // #523: a label sent for an untitled tab, "Shell" included, reads as a chosen name in
+    // the official clients, which then stop showing the tab's directory or program.
+    for args in [
+        &["rex-rune", "-e", "htop"][..],
+        &["rex-rune", "--hold", "-e", "htop"],
+        &["rex-rune", "--dir", "/srv/app"],
+        &["rex-rune", "--new", "work"],
+        &["rex-rune", "--new", "work", "-e", "htop"],
+        &["rex-rune", "--title", "  "],
+    ] {
+        let params = parse(args).unwrap().new_session(None).unwrap().params(None);
+        let windows = params["initial_windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 1, "{args:?}");
+        assert_eq!(
+            windows[0].get("window_label"),
+            None,
+            "{args:?}: the server labels an untitled tab"
+        );
+    }
+    for (args, tab) in [
+        (&["rex-rune", "--title", "Notes"][..], "Notes"),
+        (&["rex-rune", "--title", "Htop", "-e", "htop"], "Htop"),
+        (&["rex-rune", "--new", "work", "--title", "Logs"], "Logs"),
+        // A person may ask for the old default by name.
+        (&["rex-rune", "--title", "Shell"], "Shell"),
+    ] {
+        let params = parse(args).unwrap().new_session(None).unwrap().params(None);
+        assert_eq!(
+            params["initial_windows"][0]["window_label"], tab,
+            "{args:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_session_created_from_the_app_leaves_its_tab_unlabelled() {
+    let mut server = ThemeServer::start(&[("block:a", None)], None).await;
+    let host = HostConnection::spawn(server.endpoint.clone(), None, None, None, true, None);
+    until(&host, |m| m.connected).await;
+    for label in [None, Some("work")] {
+        host.commands
+            .send(HostCommand::CreateSession {
+                label: label.map(str::to_owned),
+                shell: None,
+            })
+            .unwrap();
+        let sent = methods_until(&mut server, "session.create").await;
+        let mut expected = json!({"initial_windows": [
+            {"layout": {"block": {"flavor": "com.superlogical.terminal.shell"}}}]});
+        if let Some(label) = label {
+            expected["label"] = json!(label);
+        }
+        assert_eq!(sent.last().unwrap().1, expected, "{label:?}");
+    }
+    drop(host);
 }
 
 /// The methods the client sends, in order, up to and including the next `method`.

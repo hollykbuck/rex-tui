@@ -387,6 +387,7 @@ pub(crate) struct SidebarRow {
     pub(crate) program: Option<String>,
     pub(crate) active: bool,
     pub(crate) action: SidebarAction,
+    pub(crate) default_title: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -395,6 +396,7 @@ pub(crate) struct TabHit {
     pub(crate) session: String,
     pub(crate) window: String,
     pub(crate) label: String,
+    pub(crate) default_title: bool,
 }
 
 pub(crate) struct TreePickerState {
@@ -412,6 +414,7 @@ pub(crate) struct TabMenuState {
     pub(crate) popup: Rect,
     pub(crate) list: ListState,
     pub(crate) renaming: Option<String>,
+    pub(crate) default_title: bool,
 }
 
 #[derive(Clone)]

@@ -12,7 +12,7 @@ For a default tab or terminal-pane label:
 2. When the preference is on, a title set by the terminal's own shell, or no title, yields to the foreground program and directory: `vim - ~/rex`.
 3. Without a directory, show the program alone. Without a program, keep the current title or default label.
 
-User labels always win. As before, a name identical to the default (`Shell` for a tab, `shell` for a shell pane, or that window's generated `Window <suffix>`) is indistinguishable from an unrenamed label. Rename fields start from the server label, not the generated display name. The Opus review caught the tab form retaining the display name; the fix and a headless open-form/save-unchanged regression now cover default, explicit and missing labels.
+User labels always win. As before, a name identical to the default (`Shell` for a tab, `shell` for a shell pane, or that window's generated `Window <suffix>`) is indistinguishable from an unrenamed label. Rename fields start from the server label, not the generated display name; since #523 a tab's field is empty while its label is one of those defaults, because new tabs are created without a label and the server's `Window <suffix>` is not a name anyone chose. The Opus review caught the tab form retaining the display name; the fix and a headless open-form/save-unchanged regression now cover default, explicit and missing labels.
 
 One resolver supplies toolbar/sidebar tabs, pane headers and menus, Commands and search results, notification context, close targets and the window title. Names are display-only: no title/label writes, output changes, ownership claims or layout changes.
 

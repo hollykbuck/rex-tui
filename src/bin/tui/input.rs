@@ -1328,7 +1328,6 @@ pub(crate) fn new_tab_in_session(
 ) {
     let payload = json!({
         "session_id": session,
-        "window_label": rex_rune::connection::DEFAULT_TAB_LABEL,
         "layout": layout::shell_layout(None, None),
         "focus": true,
     });
@@ -1774,6 +1773,7 @@ pub(crate) fn handle_mouse(
                     hit.session,
                     Some(hit.window),
                     hit.label,
+                    hit.default_title,
                     mouse.column,
                     mouse.row,
                 );
@@ -1813,6 +1813,7 @@ pub(crate) fn handle_mouse(
                                         session,
                                         Some(window),
                                         label,
+                                        row.default_title,
                                         mouse.column,
                                         mouse.row,
                                     );
@@ -1829,6 +1830,7 @@ pub(crate) fn handle_mouse(
                                         session,
                                         None,
                                         label,
+                                        false,
                                         mouse.column,
                                         mouse.row,
                                     );

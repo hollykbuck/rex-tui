@@ -77,6 +77,7 @@ pub(crate) struct TabSummary {
     pub(crate) active: bool,
     pub(crate) indicator: TabIndicator,
     pub(crate) program: Option<String>,
+    pub(crate) default_title: bool,
 }
 
 pub(crate) struct ServerSnapshot {
@@ -208,6 +209,7 @@ pub(crate) fn capture_snapshot(
                         active,
                         indicator,
                         program,
+                        default_title: is_default_tab_label(w),
                     })
                 })
                 .collect()
@@ -607,12 +609,7 @@ fn tab_display_label(
     if let Some(title) = focused.and_then(|b| model.shown_title(b, generated)) {
         return fish_shorten_path(title.as_ref());
     }
-    window
-        .label
-        .as_deref()
-        .filter(|l| !l.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("tab {}", idx + 1))
+    DEFAULT_TAB_LABEL.to_owned()
 }
 
 #[cfg(test)]

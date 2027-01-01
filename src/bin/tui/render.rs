@@ -492,6 +492,7 @@ fn render_status_bar(
                 session: sid.clone(),
                 window: tab.id.clone(),
                 label: tab.label.clone(),
+                default_title: tab.default_title,
             });
         }
         spans.push(pill);
@@ -551,6 +552,7 @@ pub(crate) fn build_sidebar_rows(snap: &Snapshot, state: &TuiState) -> Vec<Sideb
             program: None,
             active: is_active_host && snap.session_id.is_none(),
             action: SidebarAction::SwitchHost(host),
+            default_title: false,
         });
 
         if host_expanded {
@@ -565,6 +567,7 @@ pub(crate) fn build_sidebar_rows(snap: &Snapshot, state: &TuiState) -> Vec<Sideb
                     program: None,
                     active: is_active_sess && snap.tabs.is_empty(),
                     action: SidebarAction::SelectSession(sess.id.clone()),
+                    default_title: false,
                 });
 
                 if sess_expanded {
@@ -578,6 +581,7 @@ pub(crate) fn build_sidebar_rows(snap: &Snapshot, state: &TuiState) -> Vec<Sideb
                                 session: sess.id.clone(),
                                 window: tab.id.clone(),
                             },
+                            default_title: tab.default_title,
                         });
                     }
                 }

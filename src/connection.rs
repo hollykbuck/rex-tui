@@ -52,7 +52,10 @@ pub use focus_history::{
 };
 pub use view_fetch::ViewFetchOutcome;
 
-/// The label new tabs get. A tab that still has it shows its program's terminal title.
+/// What an untitled tab is called on this client until its program sets a terminal title.
+/// New tabs are created without a label, so the server gives them its own default and other
+/// Rex clients derive their titles too (#523). Versions through 0.24 sent this as the tab's
+/// label, so a tab that still carries it counts as untitled as well.
 pub const DEFAULT_TAB_LABEL: &str = "Shell";
 
 /// A session to create, with one tab holding one terminal.
@@ -265,7 +268,8 @@ impl Options {
 
     /// The session this launch creates on the active host, whose terminal starts `shell`.
     /// `--new` names the session, else `--title` does; `--title` names its tab, else the tab
-    /// gets [`DEFAULT_TAB_LABEL`], so it shows its program's terminal title.
+    /// is left unlabelled, so the server gives it its default label and every client shows
+    /// its program's terminal title.
     pub fn new_session(&self, shell: Option<String>) -> Option<NewSession> {
         if !self.creates_session() {
             return None;
@@ -273,7 +277,7 @@ impl Options {
         let title = self.title.clone().filter(|t| !t.trim().is_empty());
         Some(NewSession {
             label: self.new.clone().or_else(|| title.clone()),
-            tab_label: Some(title.unwrap_or_else(|| DEFAULT_TAB_LABEL.into())),
+            tab_label: title,
             shell,
             command: self.exec.clone(),
             cwd: self.dir.clone(),
@@ -5496,7 +5500,6 @@ async fn handle_command(
             state.attach_restored_selection = false;
             let new = NewSession {
                 label: label.filter(|l| !l.trim().is_empty()),
-                tab_label: Some(DEFAULT_TAB_LABEL.into()),
                 shell,
                 ..Default::default()
             };

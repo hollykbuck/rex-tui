@@ -11,7 +11,7 @@ use super::{
 };
 use rex_rune::{
     connection::{
-        Command, DEFAULT_TAB_LABEL, HostCommand, HostConnection, HostModel, HumanClose, NewSession,
+        Command, HostCommand, HostConnection, HostModel, HumanClose, NewSession,
         Options, OwnMode,
         quiet_close::{self, Closing},
         session_close::{self, Blocks},
@@ -2554,8 +2554,10 @@ impl Workspace {
                 if let Some(session) = self.model().selected.clone() {
                     let from = self.focused_block();
                     let layout = self.new_terminal(self.active);
-                    let payload =
-                        json!({"window_label":DEFAULT_TAB_LABEL,"layout":layout,"focus":true});
+                    // No `window_label`: a label sent here reads as a chosen name to other
+                    // Rex clients, which would then show it instead of the tab's directory
+                    // or program (#523).
+                    let payload = json!({"layout":layout,"focus":true});
                     self.open_terminal(
                         self.active,
                         "session.new_window",

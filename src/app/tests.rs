@@ -341,7 +341,6 @@ fn launch_after_removing_local_host_uses_the_saved_ssh_host_unless_overridden() 
                 preferred: None,
                 create: Some(NewSession {
                     label: Some("foo".into()),
-                    tab_label: Some(rex_rune::connection::DEFAULT_TAB_LABEL.into()),
                     shell: Some("fish".into()),
                     ..Default::default()
                 }),
@@ -403,7 +402,6 @@ fn rex_server_overrides_the_saved_host_and_endpoint_flag_overrides_rex_server() 
                 preferred: None,
                 create: Some(NewSession {
                     label: Some("foo".into()),
-                    tab_label: Some(rex_rune::connection::DEFAULT_TAB_LABEL.into()),
                     ..Default::default()
                 }),
             },
