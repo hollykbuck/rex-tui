@@ -9,6 +9,16 @@ It is not affiliated with, endorsed by, or supported by Superlogical or the Rex
 authors. Rex TUI is written in Rust and uses libghostty-vt for terminal
 emulation and `rexrs` for the Rex control protocol.
 
+## Demos
+
+Basic navigation: split panes, tab switching, the session tree picker and sidebar navigation.
+
+![Rex TUI basic demo](docs/demos/basic.gif)
+
+Forward panel: filtering forwards with `/` and opening the new-forward form.
+
+![Rex TUI forward panel demo](docs/demos/forwards.gif)
+
 ## Features
 
 - **Hosts**: local socket, SSH and HTTPS/WSS endpoints; saved hosts, shared host
