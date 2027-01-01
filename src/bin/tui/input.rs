@@ -9,10 +9,10 @@ use crossterm::{
     execute,
     terminal::SetTitle,
 };
-use ratatui::widgets::ListState;
+use ratatui::{layout::Rect, widgets::ListState};
 use rex_rune::{
     connection::{
-        Command, HostCommand, HostConnection, HumanClose, tailscale::TailscaleAction,
+        Command, HostCommand, HostConnection, HumanClose, OwnMode, tailscale::TailscaleAction,
     },
     hosts::canonical_endpoint,
     layout,
@@ -20,6 +20,9 @@ use rex_rune::{
     terminal::{
         CursorShape,
         copy_mode::{CopyModeInput, CopyModeOp, CopyMotion, CopyUnit},
+        selection::{
+            Geometry as SelectionGeometry, Input as SelectionInput, Phase as SelectionPhase,
+        },
     },
 };
 use serde_json::json;
@@ -34,10 +37,10 @@ use crate::{
     render::{activate_sidebar_row, set_sidebar_collapsed},
     snapshot::{Snapshot, pane_content_rect},
     state::{
-        CloseConfirm, CopyModeState, HostEditState, HostEntry, HostSwitcherState, SearchState,
-        ServerPanelState, SettingId, SettingsModalState, SettingsSection, SidebarAction,
-        ToastLevel, TreePickerState, TuiHostConfig, TuiState, host_label_from_endpoint,
-        parse_prefix_spec,
+        CloseConfirm, CopyModeState, HostEditState, HostEntry, HostSwitcherState, MouseDragState,
+        SearchState, SelectionState, ServerPanelState, SettingId, SettingsModalState,
+        SettingsSection, SidebarAction, ToastLevel, TreePickerState, TuiHostConfig, TuiState,
+        host_label_from_endpoint, parse_prefix_spec,
     },
     theme::{
         ThemePickerKind, apply_theme_picker_entry, filtered_theme_entries, open_theme_picker,
@@ -1476,6 +1479,212 @@ fn focus_pane_by_index(host: &HostConnection, snap: &Snapshot, idx: usize) {
     }
 }
 
+fn pointer_cell(content: Rect, cols: u16, rows: u16, mouse: &MouseEvent) -> (u16, u16) {
+    let cols = cols.max(1);
+    let rows = rows.max(1);
+    let x = i32::from(mouse.column) - i32::from(content.x);
+    let y = i32::from(mouse.row) - i32::from(content.y);
+    (
+        x.clamp(0, i32::from(cols) - 1) as u16,
+        y.clamp(0, i32::from(rows) - 1) as u16,
+    )
+}
+
+fn mouse_payload(action: &str, cell: (u16, u16), modifiers: KeyModifiers) -> serde_json::Value {
+    json!({
+        "action": action,
+        "button": "left",
+        "x": cell.0,
+        "y": cell.1,
+        "mods": mods_string(modifiers),
+    })
+}
+
+fn send_selection_phase(
+    host: &HostConnection,
+    state: &mut TuiState,
+    session: &str,
+    pane: &crate::snapshot::PaneView,
+    content: Rect,
+    mouse: &MouseEvent,
+    phase: SelectionPhase,
+) -> Option<u64> {
+    let frame = pane.frame.as_ref()?;
+    let cols = frame.cols.max(1);
+    let rows = frame.rows.max(1);
+    let visible_rows = content.height.max(1).min(rows).max(1);
+    let local_x = f64::from(mouse.column) - f64::from(content.x);
+    let local_y = f64::from(mouse.row) - f64::from(content.y);
+    let col = (local_x.max(0.).floor() as u16).min(cols.saturating_sub(1));
+    let row = (local_y.max(0.).floor() as u16).min(visible_rows.saturating_sub(1));
+    let revision = state.next_selection_revision;
+    state.next_selection_revision = state.next_selection_revision.wrapping_add(1).max(1);
+    let input = SelectionInput {
+        generation: pane.restore_generation,
+        revision,
+        phase,
+        at: (col, row),
+        position: (local_x, local_y),
+        geometry: SelectionGeometry {
+            columns: u32::from(cols),
+            cell_width: 1,
+            padding_left: 0,
+            screen_height: u32::from(content.height.max(1)),
+        },
+    };
+    let _ = host.commands.send(HostCommand::Terminal {
+        session: session.to_owned(),
+        block: pane.block_id.clone(),
+        command: Command::Selection(input),
+    });
+    Some(revision)
+}
+
+fn clear_selection(host: &HostConnection, snap: &Snapshot, state: &mut TuiState) {
+    state.pending_selection_copy = None;
+    let Some(selection) = state.selection.take() else {
+        return;
+    };
+    let pane = snap
+        .panes
+        .iter()
+        .find(|pane| {
+            pane.block_id == selection.block
+                && snap.session_id.as_deref() == Some(selection.session.as_str())
+        })
+        .or_else(|| snap.panes.iter().find(|pane| pane.block_id == selection.block));
+    let Some(pane) = pane else {
+        return;
+    };
+    let Some(frame) = pane.frame.as_ref() else {
+        return;
+    };
+    let revision = state.next_selection_revision;
+    state.next_selection_revision = state.next_selection_revision.wrapping_add(1).max(1);
+    let cols = frame.cols.max(1);
+    let rows = frame.rows.max(1);
+    let input = SelectionInput {
+        generation: pane.restore_generation,
+        revision,
+        phase: SelectionPhase::Clear,
+        at: (0, 0),
+        position: (0., 0.),
+        geometry: SelectionGeometry {
+            columns: u32::from(cols),
+            cell_width: 1,
+            padding_left: 0,
+            screen_height: u32::from(rows),
+        },
+    };
+    let _ = host.commands.send(HostCommand::Terminal {
+        session: selection.session,
+        block: selection.block,
+        command: Command::Selection(input),
+    });
+}
+
+fn update_pointer_drag(
+    host: &HostConnection,
+    snap: &Snapshot,
+    state: &mut TuiState,
+    mouse: &MouseEvent,
+    release: bool,
+) {
+    if let Some(drag) = state.mouse_drag.take() {
+        let current = snap.panes.iter().find(|pane| {
+            pane.block_id == drag.block
+                && snap.session_id.as_deref() == Some(drag.session.as_str())
+        });
+        let (content, cols, rows) = current
+            .and_then(|pane| {
+                pane.frame.as_ref().map(|frame| {
+                    let content = if snap.panes.len() > 1 {
+                        pane_content_rect(pane, true)
+                    } else {
+                        pane.rect
+                    };
+                    (content, frame.cols.max(1), frame.rows.max(1))
+                })
+            })
+            .unwrap_or((drag.content, drag.cols, drag.rows));
+        let cell = pointer_cell(content, cols, rows, mouse);
+        let action = if release { "release" } else { "motion" };
+        let _ = host.commands.send(HostCommand::Terminal {
+            session: drag.session.clone(),
+            block: drag.block.clone(),
+            command: Command::Mouse(mouse_payload(action, cell, mouse.modifiers)),
+        });
+        if !release {
+            state.mouse_drag = Some(MouseDragState {
+                session: drag.session,
+                block: drag.block,
+                content,
+                cols,
+                rows,
+            });
+        }
+        return;
+    }
+
+    let Some(selection) = state.selection.clone() else {
+        return;
+    };
+    if !selection.dragging {
+        return;
+    }
+    let Some(pane) = snap.panes.iter().find(|pane| {
+        pane.block_id == selection.block
+            && snap.session_id.as_deref() == Some(selection.session.as_str())
+    }) else {
+        state.selection = None;
+        state.pending_selection_copy = None;
+        return;
+    };
+    if pane.restore_generation != selection.generation {
+        state.selection = None;
+        state.pending_selection_copy = None;
+        return;
+    }
+    let multi = snap.panes.len() > 1;
+    let content = pane_content_rect(pane, multi);
+    let phase = if release {
+        SelectionPhase::Up
+    } else {
+        SelectionPhase::Move
+    };
+    if let Some(revision) =
+        send_selection_phase(host, state, &selection.session, pane, content, mouse, phase)
+    {
+        if release {
+            state.selection = Some(SelectionState {
+                session: selection.session.clone(),
+                block: selection.block.clone(),
+                generation: selection.generation,
+                dragging: false,
+                moved: selection.moved,
+            });
+            if selection.moved && state.settings.terminal.copy_on_selection {
+                state.pending_selection_copy = Some((
+                    selection.session,
+                    selection.block,
+                    revision,
+                    selection.generation,
+                ));
+            }
+        } else {
+            state.selection = Some(SelectionState {
+                session: selection.session,
+                block: selection.block,
+                generation: selection.generation,
+                dragging: true,
+                moved: true,
+            });
+        }
+    } else {
+        state.selection = None;
+    }
+}
+
 pub(crate) fn handle_mouse(
     host: &HostConnection,
     snap: &Snapshot,
@@ -1524,6 +1733,21 @@ pub(crate) fn handle_mouse(
 
     if state.has_overlay() {
         return;
+    }
+
+    if state.mouse_drag.is_some() || state.selection.as_ref().is_some_and(|s| s.dragging) {
+        match mouse.kind {
+            MouseEventKind::Drag(MouseButton::Left) => {
+                update_pointer_drag(host, snap, state, &mouse, false);
+                return;
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                update_pointer_drag(host, snap, state, &mouse, true);
+                return;
+            }
+            MouseEventKind::Moved => return,
+            _ => {}
+        }
     }
 
     if let Some(hit) = state
@@ -1627,23 +1851,32 @@ pub(crate) fn handle_mouse(
     let Some(session) = &snap.session_id else {
         return;
     };
-    let target = state
-        .last_rects
-        .iter()
-        .find(|(_, r)| {
-            mouse.column >= r.x
-                && mouse.column < r.right()
-                && mouse.row >= r.y
-                && mouse.row < r.bottom()
-        })
-        .map(|(id, r)| (id.clone(), *r));
-
-    let Some((block_id, rect)) = target else {
+    let multi = snap.panes.len() > 1;
+    let Some((pane, content)) = snap.panes.iter().find_map(|pane| {
+        let r = pane.rect;
+        (mouse.column >= r.x
+            && mouse.column < r.right()
+            && mouse.row >= r.y
+            && mouse.row < r.bottom())
+        .then(|| (pane, pane_content_rect(pane, multi)))
+    }) else {
         return;
     };
-
-    let rel_x = mouse.column.saturating_sub(rect.x);
-    let rel_y = mouse.row.saturating_sub(rect.y);
+    let block_id = pane.block_id.clone();
+    let frame_cols = pane
+        .frame
+        .as_ref()
+        .map_or(content.width.max(1), |frame| frame.cols.max(1));
+    let frame_rows = pane
+        .frame
+        .as_ref()
+        .map_or(content.height.max(1), |frame| frame.rows.max(1));
+    let cell = pointer_cell(content, frame_cols, frame_rows, &mouse);
+    let tracking = pane
+        .frame
+        .as_ref()
+        .is_some_and(|frame| frame.mouse_tracking);
+    let shift = mouse.modifiers.contains(KeyModifiers::SHIFT);
 
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
@@ -1653,42 +1886,65 @@ pub(crate) fn handle_mouse(
                     payload: json!({"session_id": session, "block_id": block_id}),
                 });
             }
-            let _ = host.commands.send(HostCommand::Terminal {
-                session: session.clone(),
-                block: block_id,
-                command: Command::Mouse(json!({
-                    "action": "press",
-                    "button": "left",
-                    "x": rel_x,
-                    "y": rel_y,
-                    "mods": mods_string(mouse.modifiers),
-                })),
+            if tracking && !shift {
+                clear_selection(host, snap, state);
+                state.mouse_drag = Some(MouseDragState {
+                    session: session.clone(),
+                    block: block_id.clone(),
+                    content,
+                    cols: frame_cols,
+                    rows: frame_rows,
+                });
+                let _ = host.commands.send(HostCommand::Terminal {
+                    session: session.clone(),
+                    block: block_id,
+                    command: Command::Mouse(mouse_payload("press", cell, mouse.modifiers)),
+                });
+                return;
+            }
+            let different_selection = state.selection.as_ref().is_some_and(|selection| {
+                selection.session != *session || selection.block != block_id
             });
+            if different_selection {
+                clear_selection(host, snap, state);
+            }
+            state.mouse_drag = None;
+            state.pending_selection_copy = None;
+            if !pane.owner {
+                let _ = host.commands.send(HostCommand::Claim {
+                    session: session.clone(),
+                    blocks: vec![block_id.clone()],
+                    mode: OwnMode::Take,
+                });
+            }
+            if send_selection_phase(
+                host,
+                state,
+                session,
+                pane,
+                content,
+                &mouse,
+                SelectionPhase::Down(1),
+            )
+            .is_some()
+            {
+                state.selection = Some(SelectionState {
+                    session: session.clone(),
+                    block: block_id,
+                    generation: pane.restore_generation,
+                    dragging: true,
+                    moved: false,
+                });
+            } else {
+                state.selection = None;
+            }
         }
-        MouseEventKind::Up(MouseButton::Left) => {
-            let _ = host.commands.send(HostCommand::Terminal {
-                session: session.clone(),
-                block: block_id,
-                command: Command::Mouse(json!({
-                    "action": "release",
-                    "button": "left",
-                    "x": rel_x,
-                    "y": rel_y,
-                    "mods": mods_string(mouse.modifiers),
-                })),
-            });
-        }
+        MouseEventKind::Up(MouseButton::Left) => {}
         MouseEventKind::ScrollUp => {
-            let mouse_tracking = snap
-                .panes
-                .iter()
-                .find(|p| p.block_id == block_id)
-                .and_then(|p| p.frame.as_ref())
-                .is_some_and(|f| f.mouse_tracking);
-            let command = if mouse_tracking {
+            let command = if tracking {
                 Command::Wheel(json!({
-                    "x": rel_x,
-                    "y": rel_y,
+                    "x": cell.0,
+                    "y": cell.1,
                     "delta_x": 0,
                     "delta_y": -3,
                 }))
@@ -1702,16 +1958,10 @@ pub(crate) fn handle_mouse(
             });
         }
         MouseEventKind::ScrollDown => {
-            let mouse_tracking = snap
-                .panes
-                .iter()
-                .find(|p| p.block_id == block_id)
-                .and_then(|p| p.frame.as_ref())
-                .is_some_and(|f| f.mouse_tracking);
-            let command = if mouse_tracking {
+            let command = if tracking {
                 Command::Wheel(json!({
-                    "x": rel_x,
-                    "y": rel_y,
+                    "x": cell.0,
+                    "y": cell.1,
                     "delta_x": 0,
                     "delta_y": 3,
                 }))

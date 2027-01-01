@@ -23,6 +23,7 @@ pub(crate) struct PaneView {
     pub(crate) block_id: String,
     pub(crate) rect: Rect,
     pub(crate) focused: bool,
+    pub(crate) owner: bool,
     pub(crate) frame: Option<Arc<Frame>>,
     pub(crate) restore_generation: u64,
     pub(crate) copy_ended_epoch: u64,
@@ -228,7 +229,7 @@ pub(crate) fn capture_snapshot(
             if focused_block.is_none() && is_focused {
                 focused_block = Some(placement.block.clone());
             }
-            let (frame, restore_generation, copy_ended_epoch) = model
+            let (frame, restore_generation, copy_ended_epoch, owner) = model
                 .terminals
                 .get(&placement.block)
                 .map(|conn| {
@@ -240,9 +241,10 @@ pub(crate) fn capture_snapshot(
                         term.frame.clone(),
                         term.restore_generation,
                         term.copy_ended_epoch,
+                        term.owner,
                     )
                 })
-                .unwrap_or((None, 0, 0));
+                .unwrap_or((None, 0, 0, false));
             let inner = if multi && rect.width >= 3 && rect.height >= 3 {
                 Rect::new(rect.x + 1, rect.y + 1, rect.width - 2, rect.height - 2)
             } else {
@@ -252,6 +254,7 @@ pub(crate) fn capture_snapshot(
                 block_id: placement.block,
                 rect: if multi { rect } else { inner },
                 focused: is_focused,
+                owner,
                 frame,
                 restore_generation,
                 copy_ended_epoch,

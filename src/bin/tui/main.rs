@@ -260,9 +260,11 @@ fn run_loop(
             state.current_endpoint = target.endpoint;
             state.current_host_label = target.label.clone();
             state.last_sizes.clear();
-            state.last_rects.clear();
             state.copy_mode = None;
             state.search = None;
+            state.selection = None;
+            state.mouse_drag = None;
+            state.pending_selection_copy = None;
             state.confirm_close = None;
             state.session_picker = None;
             state.host_switcher = None;
@@ -311,6 +313,34 @@ fn run_loop(
             state.sidebar_list.select(Some(active_idx));
         }
 
+        if let Some((session, block, revision, generation)) = state.pending_selection_copy.clone() {
+            if snap.session_id.as_deref() != Some(session.as_str()) {
+                state.pending_selection_copy = None;
+            } else if let Some(pane) = snap.panes.iter().find(|p| p.block_id == block) {
+                if pane.restore_generation != generation {
+                    state.pending_selection_copy = None;
+                } else if let Some(frame) = &pane.frame {
+                    if frame.selection_revision == revision {
+                        state.pending_selection_copy = None;
+                        if let Some(text) = frame
+                            .selection_text
+                            .as_deref()
+                            .filter(|text| !text.is_empty())
+                        {
+                            copy_to_clipboard_osc52(text);
+                            let msg = format!("Copied {} chars", text.chars().count());
+                            state.push_toast("Clipboard", msg.clone(), ToastLevel::Success);
+                            state.copy_notice = Some(msg);
+                        }
+                    } else if frame.selection_revision > revision {
+                        state.pending_selection_copy = None;
+                    }
+                }
+            } else {
+                state.pending_selection_copy = None;
+            }
+        }
+
         for yanked in &snap.yanked_texts {
             copy_to_clipboard_osc52(yanked);
             let msg = format!("Copied {} chars", yanked.chars().count());
@@ -329,11 +359,6 @@ fn run_loop(
         }
 
         sync_pane_sizes(host, &snap.panes, &mut state.last_sizes);
-        state.last_rects = snap
-            .panes
-            .iter()
-            .map(|p| (p.block_id.clone(), p.rect))
-            .collect();
 
         let endpoint_display = state.current_endpoint.clone();
         terminal.draw(|f| {

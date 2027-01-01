@@ -414,6 +414,23 @@ pub(crate) struct TabMenuState {
     pub(crate) renaming: Option<String>,
 }
 
+#[derive(Clone)]
+pub(crate) struct SelectionState {
+    pub(crate) session: String,
+    pub(crate) block: String,
+    pub(crate) generation: u64,
+    pub(crate) dragging: bool,
+    pub(crate) moved: bool,
+}
+
+pub(crate) struct MouseDragState {
+    pub(crate) session: String,
+    pub(crate) block: String,
+    pub(crate) content: Rect,
+    pub(crate) cols: u16,
+    pub(crate) rows: u16,
+}
+
 pub(crate) struct TuiState {
     pub(crate) prefix: PrefixKey,
     pub(crate) prefix_active: bool,
@@ -449,7 +466,10 @@ pub(crate) struct TuiState {
     pub(crate) notify_coord: Coordinator,
     pub(crate) prev_tab_indicators: HashMap<String, TabIndicator>,
     pub(crate) last_sizes: HashMap<String, (u16, u16)>,
-    pub(crate) last_rects: Vec<(String, Rect)>,
+    pub(crate) selection: Option<SelectionState>,
+    pub(crate) mouse_drag: Option<MouseDragState>,
+    pub(crate) next_selection_revision: u64,
+    pub(crate) pending_selection_copy: Option<(String, String, u64, u64)>,
     pub(crate) last_title: String,
     pub(crate) last_cursor_style: Option<(CursorShape, bool)>,
     pub(crate) should_quit: bool,
@@ -501,7 +521,10 @@ impl TuiState {
             notify_coord: Coordinator::runtime(),
             prev_tab_indicators: HashMap::new(),
             last_sizes: HashMap::new(),
-            last_rects: Vec::new(),
+            selection: None,
+            mouse_drag: None,
+            next_selection_revision: 1,
+            pending_selection_copy: None,
             last_title: String::new(),
             last_cursor_style: None,
             should_quit: false,
