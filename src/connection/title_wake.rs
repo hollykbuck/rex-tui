@@ -80,7 +80,10 @@ impl HostWake {
 impl Shared {
     pub(super) fn block_event(&self, session: &str, block: String, change: BlockEvent) {
         let BlockEvent::Title { text, owner } = change else {
-            self.update(|m| m.apply_block_event(session, block, change));
+            // Programs repeat stateful reports (for example OSC 9;4 progress keep-alives,
+            // some as often as every 100ms). Skip waking the UI when the stored model did
+            // not change.
+            self.update_if(|m| m.apply_block_event(session, block, change));
             return;
         };
         let mut m = self.model.lock().expect("host model");

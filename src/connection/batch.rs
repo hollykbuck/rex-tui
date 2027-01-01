@@ -169,9 +169,7 @@ pub(super) fn record(
     if name == "title" && seqs.title(reply.seq) {
         shared.block_event(session, block.into(), activity::parse_title(&reply.value));
     } else if name == "process" && seqs.process(reply.seq) {
-        shared.update(|m| {
-            m.apply_block_event(session, block.into(), activity::parse_process(&reply.value))
-        });
+        shared.block_event(session, block.into(), activity::parse_process(&reply.value));
     }
 }
 

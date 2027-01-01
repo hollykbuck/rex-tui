@@ -902,23 +902,30 @@ impl HostModel {
         })
     }
 
-    pub fn apply_block_event(&mut self, session: &str, block: String, event: BlockEvent) {
+    pub fn apply_block_event(&mut self, session: &str, block: String, event: BlockEvent) -> bool {
         match event {
             BlockEvent::StatusChanged { id, mut record } => {
                 let read = self.status_read.contains(&block);
-                let records = self.activity.entry(block).or_default();
-                record.observe_at(records.get(&id), read, std::time::Instant::now());
-                records.insert(id, record);
+                let previous = self.activity.get(&block).and_then(|r| r.get(&id));
+                record.observe_at(previous, read, std::time::Instant::now());
+                if previous == Some(&record) {
+                    return false;
+                }
+                self.activity.entry(block).or_default().insert(id, record);
+                true
             }
             BlockEvent::StatusRemoved { ids } => {
+                let mut changed = false;
                 if let Some(records) = self.activity.get_mut(&block) {
                     for id in ids {
-                        records.remove(&id);
+                        changed |= records.remove(&id).is_some();
                     }
                     if records.is_empty() {
                         self.activity.remove(&block);
+                        changed = true;
                     }
                 }
+                changed
             }
             BlockEvent::Process {
                 name,
@@ -927,41 +934,31 @@ impl HostModel {
                 pids,
                 place,
             } => {
-                self.set_place(&block, place);
+                let mut changed = self.set_place(&block, place);
                 // A progress report belongs to the program in the foreground; one that ends
                 // without clearing its report (a crash, a kill) must not leave it on the tab.
                 // Another run of the same program has the same name, so its pid counts too;
                 // a child taking the foreground leaves its parent's pid in the chain.
-                let was = self.programs.get(&block).cloned();
                 let left = self
                     .foreground
                     .get(&block)
                     .and_then(|chain| chain.first())
                     .is_some_and(|pid| !pids.contains(pid));
-                match name {
-                    Some(name) => self.programs.insert(block.clone(), name),
-                    None => self.programs.remove(&block),
-                };
-                match executable {
-                    Some(executable) => self.executables.insert(block.clone(), executable),
-                    None => self.executables.remove(&block),
-                };
-                match script {
-                    Some(script) => self.scripts.insert(block.clone(), script),
-                    None => self.scripts.remove(&block),
-                };
-                if left || self.programs.get(&block) != was.as_ref() {
-                    self.progress.remove(&block);
+                let program_changed = set_opt(&mut self.programs, &block, name);
+                changed |= program_changed;
+                changed |= set_opt(&mut self.executables, &block, executable);
+                changed |= set_opt(&mut self.scripts, &block, script);
+                if left || program_changed {
+                    changed |= self.progress.remove(&block).is_some();
                 }
-                if pids.is_empty() {
-                    self.foreground.remove(&block);
-                } else {
-                    self.foreground.insert(block, pids);
-                }
+                changed |= set_opt(
+                    &mut self.foreground,
+                    &block,
+                    (!pids.is_empty()).then_some(pids),
+                );
+                changed
             }
-            BlockEvent::Title { text, owner } => {
-                self.set_title(block, text, owner);
-            }
+            BlockEvent::Title { text, owner } => self.set_title(block, text, owner),
             BlockEvent::Notification { title, body } => {
                 // A program spamming notifications can't grow this without bound.
                 if self.notices.len() < 32 {
@@ -971,18 +968,19 @@ impl HostModel {
                         title,
                         body,
                     });
+                    true
+                } else {
+                    false
                 }
             }
-            BlockEvent::Progress(Some(progress)) => {
-                self.progress.insert(block, progress);
-            }
-            BlockEvent::Progress(None) => {
-                self.progress.remove(&block);
-            }
+            BlockEvent::Progress(progress) => set_opt(&mut self.progress, &block, progress),
             BlockEvent::Bell => {
                 // A program ringing in a loop can't grow this without bound.
                 if self.bells.len() < 32 {
                     self.bells.push((session.into(), block));
+                    true
+                } else {
+                    false
                 }
             }
         }
@@ -1736,6 +1734,19 @@ impl Drop for HostConnection {
     }
 }
 
+fn set_opt<T: PartialEq>(map: &mut HashMap<String, T>, key: &str, value: Option<T>) -> bool {
+    match value {
+        Some(value) => {
+            if map.get(key) == Some(&value) {
+                return false;
+            }
+            map.insert(key.to_owned(), value);
+            true
+        }
+        None => map.remove(key).is_some(),
+    }
+}
+
 #[derive(Clone)]
 struct Shared {
     model: Arc<Mutex<HostModel>>,
@@ -1745,13 +1756,24 @@ struct Shared {
 }
 impl Shared {
     fn update(&self, change: impl FnOnce(&mut HostModel)) {
-        {
+        self.update_if(|m| {
+            change(m);
+            true
+        });
+    }
+    fn update_if(&self, change: impl FnOnce(&mut HostModel) -> bool) {
+        let changed = {
             let mut model = self.model.lock().expect("host model");
-            change(&mut model);
-            // Every change goes through here, so no path can leave a tab unsettled.
-            model.settle_tabs();
+            let changed = change(&mut model);
+            if changed {
+                // Every change goes through here, so no path can leave a tab unsettled.
+                model.settle_tabs();
+            }
+            changed
+        };
+        if changed {
+            self.wake.notify();
         }
-        self.wake.notify();
     }
     fn status(&self, status: impl Into<String>, connected: bool) {
         self.update(|m| {
@@ -3179,7 +3201,7 @@ async fn handle_event(
             if seqs.report(&mut change, event.seq) {
                 shared.block_event(id, block, change);
             } else if matches!(change, BlockEvent::StatusChanged { .. }) {
-                shared.update(|m| report_seq::confirm(m.activity.get_mut(&block), &change));
+                shared.update_if(|m| report_seq::confirm(m.activity.get_mut(&block), &change));
             }
             // Read-only, and allowed for any session once attach_all is active. The layout
             // read is left to the paced background reader, so it never holds this event up,

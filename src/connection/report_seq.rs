@@ -105,13 +105,19 @@ impl ReportSeqs {
 
 /// A live report that a read took in first: the record the read holds is still the
 /// report's news when it says the same.
-pub(super) fn confirm(records: Option<&mut BTreeMap<String, StatusRecord>>, change: &BlockEvent) {
+pub(super) fn confirm(
+    records: Option<&mut BTreeMap<String, StatusRecord>>,
+    change: &BlockEvent,
+) -> bool {
     if let (Some(records), BlockEvent::StatusChanged { id, record }) = (records, change)
         && let Some(held) = records.get_mut(id)
         && held.state == record.state
+        && !held.live
     {
         held.live = true;
+        return true;
     }
+    false
 }
 
 #[cfg(test)]
@@ -205,10 +211,20 @@ mod tests {
         seqs.status(3, &mut records, blocked());
         assert!(!records[""].live);
         // ...until the report it already holds arrives.
-        confirm(Some(&mut records), &changed("", ProgramState::Working));
+        assert!(
+            !confirm(Some(&mut records), &changed("", ProgramState::Working)),
+            "a report of another state"
+        );
         assert!(!records[""].live, "a report of another state");
-        confirm(Some(&mut records), &changed("", ProgramState::Blocked));
+        assert!(confirm(
+            Some(&mut records),
+            &changed("", ProgramState::Blocked)
+        ));
         assert!(records[""].live);
+        assert!(
+            !confirm(Some(&mut records), &changed("", ProgramState::Blocked)),
+            "already live"
+        );
         // A later read keeps the news when it agrees, and when it shows a change made
         // since: that change's own report is still on its way.
         seqs.status(4, &mut records, blocked());

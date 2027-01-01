@@ -153,10 +153,19 @@ pub fn directory(cwd: &str, home: Option<&str>) -> String {
 impl HostModel {
     /// Record where `block`'s foreground program is. A home directory the server gave once
     /// stays known: it is the terminal's, and events from older servers leave it out.
-    pub(super) fn set_place(&mut self, block: &str, place: Place) {
-        let known = self.places.entry(block.to_owned()).or_default();
-        let home = place.home.or(known.home.take());
-        *known = Place { home, ..place };
+    pub(super) fn set_place(&mut self, block: &str, place: Place) -> bool {
+        let home = place
+            .home
+            .or_else(|| self.places.get(block).and_then(|known| known.home.clone()));
+        let next = Place { home, ..place };
+        if next == Place::default() {
+            return self.places.remove(block).is_some();
+        }
+        if self.places.get(block) == Some(&next) {
+            return false;
+        }
+        self.places.insert(block.to_owned(), next);
+        true
     }
 
     /// Whether the block's title was set by the terminal's own shell, not by a program
