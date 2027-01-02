@@ -210,3 +210,9 @@ Rex TUI uses [a10y/rexrs](https://github.com/a10y/rexrs) (MIT OR Apache-2.0)
 and [Ghostty](https://github.com/ghostty-org/ghostty) via the pinned
 `ghostty-vt` crate. Thanks to Superlogical Rex for the server and protocol this
 client follows.
+
+This project is forked from [shuv1337/rex-rune](https://github.com/shuv1337/rex-rune), 
+which is a third-party, cross-platform GUI client implementation of rex.
+
+TUI design heavily inspired by [Herdr](https://github.com/herdrdev/herdr). 
+Herdr offers an excellent user experience.
